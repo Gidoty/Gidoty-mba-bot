@@ -6,7 +6,7 @@ Status: on a branch (stacked on the live RSI PR), not merged, not deployed. Ship
 Identical to today: `donchian_breakout_v1` is paper only; a live account never reaches the Donchian code (a test poisons it).
 
 ## Switch ON, what changes
-An account opted in to `donchian_breakout_v1` (owner-set `extra_strategies`), LIVE or DEMO, with `DONCHIAN_ENABLED=true`, `NEW_STRATEGY_GUARDS_MODE=enforce` and `FEE_GUARD_MARGIN` above 0:
+Any LIVE or DEMO account, when the bot has enabled Donchian (`donchian` in `ENABLED_STRATEGIES`, the same for every account), with `DONCHIAN_ENABLED=true`, `NEW_STRATEGY_GUARDS_MODE=enforce` and `FEE_GUARD_MARGIN` above 0:
 * **Entry:** a close beyond the 20-candle channel with volume 1.5 x average and ATR not extreme, on closed candles, through the same `_maybe_enter` and `lifecycle.open_live_trade` as EMA (kill switch, daily dollar limit, 50% total stop, guards, fee guard, pre-entry protection check, leverage cap, risk = smaller of the account's and `DONCHIAN_RISK_PCT`, protective stop placed and verified). Spot long only. Stored `strategy_id=donchian_breakout_v1` and `initial_stop_price` (the stop it opened with).
 * **Priority for the one live slot:** Donchian first, then EMA, then RSI. If Donchian enters, EMA and RSI wait.
 * **Trailing stop (`lifecycle.move_stop`):** from the closed candles after the entry the trail is the extreme since entry minus 2 x ATR, ratcheted. The resting protective stop is moved to it only if it is **better** than the stop resting now (up for a long, down for a short) and still on the losing side of the price. **The new stop is placed first and read back resting; only then is it recorded on the trade; only then is the old stop cancelled.** If placing or verifying the new stop fails (any error), the old stop is untouched, the trade stays open and protected, any half-placed new order is cancelled, and the customer gets one alert (not repeated for 6 hours): "Could not move the trailing stop... Your existing stop-loss at X is still in place." If only the old cancel fails, the move stands (two stops rest, which is safe) and the leftover is cleared when the trade closes.
@@ -28,10 +28,10 @@ The trailing level is `donchian_trail.py`, not `donchian.py`: that file's hash i
 `trades.initial_stop_price`, nullable float. Additive, idempotent, reversible. Not run. Written for every new live trade; read only by the trailing code.
 
 ## Owner steps and rollback
-`DONCHIAN_ENABLED=true`, `NEW_STRATEGY_GUARDS_MODE=enforce`, `FEE_GUARD_MARGIN` above 0, the account's `extra_strategies` set by you, then `LIVE_DONCHIAN=true` with restart gate and restart. Rollback: remove the line and restart (an open trade keeps being managed); `alembic downgrade a6e2c4f8b1d3` drops the column.
+`DONCHIAN_ENABLED=true`, `NEW_STRATEGY_GUARDS_MODE=enforce`, `FEE_GUARD_MARGIN` above 0, `ENABLED_STRATEGIES` including `donchian`, then `LIVE_DONCHIAN=true` with restart gate and restart. Rollback: remove the line and restart (an open trade keeps being managed); `alembic downgrade a6e2c4f8b1d3` drops the column.
 
 ## NOT verified
 Profit; Binance behaviour on second stops (above); Spot trailing; the screens (none changed).
 
 ## Auto Select
-An Auto Select account opted in to this strategy now has it evaluated every round on every candidate pair, whether or not EMA found a signal: see `docs/safety/auto_select_strategies.md`.
+An Auto Select account, when the bot has enabled this strategy, now has it evaluated every round on every candidate pair, whether or not EMA found a signal: see `docs/safety/auto_select_strategies.md`.

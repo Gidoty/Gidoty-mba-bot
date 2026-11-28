@@ -59,7 +59,7 @@ position API.
 
 * No frontend change. `/api/account/position` still describes the OLDEST open trade. A new `/api/account/positions` lists every open trade;
   no screen uses it yet.
-* Auto Select is ignored for an account that uses a pair list and for an account the owner opted in to a new strategy (`extra_strategies`); other paper accounts keep it.
+* Auto Select is ignored for an account that uses a pair list and, when the bot has enabled a new strategy (`ENABLED_STRATEGIES`), for every paper account; with only EMA enabled paper accounts keep it.
 * Guard statistics (loss streak, daily loss, expectancy) are kept per strategy since the strategy PRs (audit L10; a row with no strategy id is the EMA strategy's) and charged each strategy's own fee and slippage per market. The stop cooldown and the RSI two-loss pause are per pair. The market grade still pools all of the account's paper trades, each at its own strategy's costs.
 * Three crypto trades at once are often one bet, because the pairs move together. `MAX_TOTAL_RISK_PCT` (default 2.0, so two trades at 1 percent
   each) is the real protection, not the trade count. With the default, a third trade at 1 percent risk is refused. Raise it deliberately.
@@ -80,13 +80,13 @@ and the old code does not know the new columns' meaning); deploying the new code
 2. Stop the service.
 3. Back up the database (and check the backup).
 4. Migrate: `alembic upgrade head` from the app directory with the service's `DATABASE_URL`. This applies, in order, `a1d7c4e9b2f6` (columns, per-pair index), `e7a2c9d4b1f8` (the one-live-trade-per-account index; it refuses if an account already has
-   two non-terminal live trades) and `f3c8a1d6e2b9` (the per-account opt-in column). On the way it also applies any earlier pending revision.
+   two non-terminal live trades) and `f3c8a1d6e2b9` (the per-account opt-in column, now retired: nothing reads it). On the way it also applies any earlier pending revision.
 5. Deploy the code (switches default to the old behaviour; nothing else changes until you set a switch).
 6. Start the service and check the health endpoint and the journal. Set `API_SINGLE_INSTANCE_LOCK=true` in the same environment change if it is not set yet (this stack does not change the default).
-7. For a paper test account: set `pair_list` in the database (and, for the new strategies, `extra_strategies`; see rsi_mr_v1.md and donchian_breakout_v1.md), set `MAX_OPEN_POSITIONS=2` or `3`, restart in a quiet moment, watch the journal.
+7. For a paper test account: set `pair_list` in the database (and, for the new strategies, `ENABLED_STRATEGIES`, which is bot-wide; see rsi_mr_v1.md and donchian_breakout_v1.md), set `MAX_OPEN_POSITIONS=2` or `3`, restart in a quiet moment, watch the journal.
 8. Rollback: set `MAX_OPEN_POSITIONS=1` (existing trades are still managed). Downgrading the migrations needs every account at one non-terminal trade (the `a1d7c4e9b2f6` downgrade refuses otherwise).
    **What a database downgrade loses** (audit M6): `trades.strategy_id` (an open rsi_mr_v1 or donchian_breakout_v1 paper trade is then relabelled as ema_cross_atr_v1 after a later re-upgrade and is exited by the EMA rules; close such trades first),
-   `trading_accounts.pair_list` and `trading_accounts.extra_strategies` (every account is EMA only with one pair), and the live-trade and per-pair indexes (back to one trade per account). The `c9f6a3b1d5e7` downgrade, which would also drop all strategy pauses,
+   `trading_accounts.pair_list` and `trading_accounts.extra_strategies` (the retired column; every account is with one pair), and the live-trade and per-pair indexes (back to one trade per account). The `c9f6a3b1d5e7` downgrade, which would also drop all strategy pauses,
    refuses while an active pause exists (see strategy_guards.md). Prefer switching the features off (`MAX_OPEN_POSITIONS=1`, the strategy switches off) over downgrading.
 
 ## Noted by the independent audit, NOT changed (docs note only)
