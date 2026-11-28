@@ -40,12 +40,11 @@ def st(**over):
 _n = __import__("itertools").count()
 
 
-def live_account(settings, *, market="spot", opted=True, risk=1.0, **kw):
+def live_account(settings, *, market="spot", opted=True, risk=1.0, **kw):  # `opted` is ignored: the bot setting (ENABLED_STRATEGIES) decides for every account
     kw.setdefault("email", f"lrsi{next(_n)}@example.com")
     aid = new_account(settings, market_type=market, **kw)
     with session_scope() as s:
         a = s.get(TradingAccount, aid)
-        a.extra_strategies = "rsi_mr_v1" if opted else None
         a.risk_pct = risk
     return aid
 
@@ -97,9 +96,9 @@ def test_an_opted_in_live_account_takes_a_protected_rsi_entry(db, monkeypatch, m
     assert "Risk:" in "\n".join(n.texts) and "(0.50% of balance)" in "\n".join(n.texts)
 
 
-def test_an_account_that_is_not_opted_in_takes_nothing(db, monkeypatch):
-    settings, client = setup(monkeypatch)
-    aid = live_account(settings, opted=False)
+def test_a_bot_that_has_not_enabled_rsi_takes_nothing_for_any_account(db, monkeypatch):
+    settings, client = setup(monkeypatch, enabled_strategies="ema,donchian")
+    aid = live_account(settings)
     run_cycle(aid, settings)
     assert all_trades(aid) == [] and client.orders == {}
 
@@ -158,11 +157,11 @@ def test_the_entry_function_itself_refuses_a_live_rsi_call_with_the_switch_off(d
     assert all_trades(aid) == [] and client.orders == {}
 
 
-def test_the_entry_function_refuses_a_live_rsi_call_for_an_account_that_is_not_opted_in(db, monkeypatch):
+def test_the_entry_function_refuses_a_live_rsi_call_when_the_bot_has_not_enabled_rsi(db, monkeypatch):
     import asyncio
 
-    settings, client = setup(monkeypatch)
-    aid = live_account(settings, opted=False)
+    settings, client = setup(monkeypatch, enabled_strategies="ema")
+    aid = live_account(settings)
     sig = rsi_mr.RsiSignal(side="long", reason="x", rsi=40.0, prev_rsi=28.0, adx=20.0, atr=1.0, atr_pct=1.0)
 
     async def go():
@@ -198,8 +197,6 @@ def test_the_demo_mode_labels_an_rsi_entry_demo(db, monkeypatch):
     install_recording(monkeypatch, client)
     monkeypatch.setattr(trader, "generate_signal", lambda *a, **k: NO_EMA)
     aid = demo_account(settings)
-    with session_scope() as s:
-        s.get(TradingAccount, aid).extra_strategies = "rsi_mr_v1"
     n = run_cycle(aid, settings)
     t = the_trade(aid)
     assert t.strategy_id == "rsi_mr_v1" and t.is_demo is True

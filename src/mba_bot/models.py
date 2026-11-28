@@ -78,8 +78,8 @@ class TradingAccount(Base):
     # database; no API or screen writes it. Used only when MAX_OPEN_POSITIONS is above 1 and the account is in paper mode.
     # NULL or empty = the single `pair`, exactly as before. Read it through multi_trade.trading_pairs(account).
     pair_list: Mapped[str | None] = mapped_column(String(80), nullable=True)
-    # Which of the NEW strategies this account has been opted in to (comma separated: rsi_mr_v1, donchian_breakout_v1). Set by the owner directly in the
-    # database; no API, screen or onboarding step writes it. NULL or empty means EMA only, exactly as before. Read it through multi_trade.account_strategies.
+    # RETIRED (docs/safety/bot_wide_features.md): nothing reads this column any more. Which strategies trade is a bot-level setting (ENABLED_STRATEGIES), the same for every account. The column is kept only so no
+    # migration is needed; ops/db/retire_extra_strategies.py clears the old values.
     extra_strategies: Mapped[str | None] = mapped_column(String(80), nullable=True)
     # The most position value, as a multiple of capital, the customer lets the bot open on Futures (whole number 1 to 5; empty is read as 3, see leverage.py).
     # Applies to NEW entries only; Spot ignores it.

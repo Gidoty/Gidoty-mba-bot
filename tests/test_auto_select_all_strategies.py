@@ -58,12 +58,11 @@ RSI_FLAT = rsi_raw([100.0] * 60)
 RSI_HIT = rsi_raw(RSI_LONG)
 
 
-def auto_account(settings, *, extra=BOTH, market="futures", pair="BTC/USDT"):
+def auto_account(settings, *, extra=BOTH, market="futures", pair="BTC/USDT"):  # `extra` is ignored: the bot setting decides (kept so the call sites read as before)
     aid = new_account(settings, market_type=market, pair=pair, email=f"auto{next(_n)}@example.com")
     with session_scope() as s:
         a = s.get(TradingAccount, aid)
         a.pair_selection_mode = "auto"
-        a.extra_strategies = extra
     return aid
 
 
@@ -220,7 +219,7 @@ def test_a_strategy_that_could_not_be_evaluated_is_still_recorded_as_not_evaluat
 
 
 # ------------------------------------------------------------------ accounts that have not opted in behave as today
-def test_who_runs_the_new_path_only_opted_in_live_auto_accounts():
+def test_who_runs_the_new_path_only_live_auto_accounts_when_the_bot_has_enabled_the_strategies():
     class A:
         pair_selection_mode, extra_strategies = "auto", BOTH
 
@@ -229,16 +228,17 @@ def test_who_runs_the_new_path_only_opted_in_live_auto_accounts():
     assert trader._auto_new_strategies(st(), a, True) == []  # paper
     assert trader._auto_new_strategies(st(live_donchian=False), a, False) == ["rsi_mr_v1"]
     assert trader._auto_new_strategies(st(donchian_enabled=False, rsi_mr_enabled=False), a, False) == []  # strategy switches off
-    a.extra_strategies = None
-    assert trader._auto_new_strategies(st(), a, False) == []  # not opted in
-    a.extra_strategies, a.pair_selection_mode = BOTH, "manual"
+    assert trader._auto_new_strategies(st(enabled_strategies="ema"), a, False) == []  # the bot has not enabled them
+    assert trader._auto_new_strategies(st(enabled_strategies="ema,rsi"), a, False) == ["rsi_mr_v1"]
+    a.extra_strategies = BOTH  # the retired column is ignored whatever it holds
+    a.pair_selection_mode = "manual"
     assert trader._auto_new_strategies(st(), a, False) == []  # manual accounts keep their own path
 
 
 @pytest.mark.parametrize("data", ["flat", "donchian_hit", "ema_cross"])
-def test_an_account_that_has_not_opted_in_never_reaches_the_new_code_and_reads_no_extra_candles(db, monkeypatch, data):
+def test_with_the_strategies_not_enabled_no_account_reaches_the_new_code_and_reads_no_extra_candles(db, monkeypatch, data):
     by = {"flat": {p: DON_FLAT for p in PAIRS}, "donchian_hit": {**{p: DON_FLAT for p in PAIRS}, "XRP/USDT": DON_HIT}, "ema_cross": {**{p: DON_FLAT for p in PAIRS}, "BTC/USDT": BULLISH_OHLCV}}[data]
-    settings = st()
+    settings = st(enabled_strategies="ema")
     client = rig(monkeypatch, by, trade_pair="BTC/USDT")
     called = []
 

@@ -74,6 +74,7 @@ class Facts:
     precheck_safety_fraction: float = 0.75
     precheck_cross_factor: float = 0.9
     precheck_max_leverage: float = 125.0
+    strategies_enabled: frozenset = frozenset()  # the new strategies the BOT has enabled (the same for every account)
 
 
 def _num(x) -> float | None:
@@ -278,7 +279,7 @@ def advise(account, f: Facts, proposed: Proposed | None = None) -> list[dict]:
                 notes.append(Note("pair_viability", TIP, render("pair_viable", **args), None, "trading"))
 
     # --- 7: strategies ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    opted = multi_trade.account_strategies(account)
+    opted = f.strategies_enabled
     running = set()
     off = []
     for sid, name in (("donchian_breakout_v1", "Donchian"), ("rsi_mr_v1", "RSI")):

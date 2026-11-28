@@ -192,13 +192,13 @@ def test_a_value_already_on_file_needs_no_tick_in_the_advisor_either():
 # ------------------------------------------------------------------------------------------------ pure rules against their enforcement functions
 def _facts(**kw):
     base = dict(switch_multi=True, risk_pct_max=40.0, max_notional_multiplier=3.0, futures_max_leverage=5, live_total_risk_cap_pct=3.0, donchian_risk_pct=0.5, rsi_risk_pct=0.5, rsi_live=True,
-                donchian_live=True, daily_limit_now=None, reference_value=None, acks_on_file={risk_limits.ACK_HIGH: True, risk_limits.ACK_VERY_HIGH: True}, pair_min_notional={})
+                donchian_live=True, strategies_enabled=frozenset({"donchian_breakout_v1", "rsi_mr_v1"}), daily_limit_now=None, reference_value=None, acks_on_file={risk_limits.ACK_HIGH: True, risk_limits.ACK_VERY_HIGH: True}, pair_min_notional={})
     base.update(kw)
     return sa.Facts(**base)
 
 
 def _acct(**kw):
-    base = dict(market_type="futures", pair="BTC/USDT", risk_pct=1.0, allocated_capital=100.0, live_slots=1, pair_selection_mode="manual", max_leverage=3, pair_list=None, extra_strategies=None)
+    base = dict(market_type="futures", pair="BTC/USDT", risk_pct=1.0, allocated_capital=100.0, live_slots=1, pair_selection_mode="manual", max_leverage=3, pair_list=None)
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -264,7 +264,7 @@ def test_slots_need_pairs_and_the_note_names_the_count():
 
 
 def test_strategies_follow_the_priority_and_use_the_smaller_risk():
-    acct = _acct(risk_pct=2.0, extra_strategies="rsi_mr_v1,donchian_breakout_v1")
+    acct = _acct(risk_pct=2.0)
     note = next(n for n in sa.advise(acct, _facts()) if n["id"] == "strategies")
     assert note["text"].index("Donchian") < note["text"].index("EMA") < note["text"].index("RSI")
     assert "Donchian 0.5%" in note["text"] and "EMA 2%" in note["text"] and "RSI 0.5%" in note["text"]

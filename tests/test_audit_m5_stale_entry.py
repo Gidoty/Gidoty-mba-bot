@@ -48,7 +48,6 @@ def run(monkeypatch, candles, minutes, *, strategy, **over):
     with session_scope() as s:
         a = s.get(TradingAccount, aid)
         a.bot_started_at = None
-        a.extra_strategies = strategy
     run_cycle(aid, st)
     return aid
 
@@ -123,7 +122,6 @@ def test_a_pre_entry_wick_does_not_close_a_trade_in_the_cycle(db, monkeypatch):
     with session_scope() as s:
         a = s.get(TradingAccount, aid)
         a.bot_started_at = None
-        a.extra_strategies = "donchian_breakout_v1"
         s.add(Trade(account_id=aid, side="long", is_paper=True, entry_price=103.0, quantity=1.0, stop_loss_price=100.0, status="open", pair="BTC/USDT",
                     strategy_id="donchian_breakout_v1", opened_at=datetime.fromtimestamp((entry_candle_start + 600_000) / 1000, tz=U)))
     run_cycle(aid, st)

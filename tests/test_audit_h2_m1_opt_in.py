@@ -1,5 +1,5 @@
-"""Audit H2 and M1: rsi_mr_v1 and donchian_breakout_v1 are opted in PER ACCOUNT (trading_accounts.extra_strategies, set by the owner in the database; NULL means
-EMA only) and read their own guard mode NEW_STRATEGY_GUARDS_MODE (default off), in which only `enforce` lets them trade. STRATEGY_GUARDS_MODE then affects only EMA."""
+"""Audit H2 and M1, as changed by docs/safety/bot_wide_features.md: rsi_mr_v1 and donchian_breakout_v1 are enabled for the WHOLE BOT (ENABLED_STRATEGIES, the same for every account; the old per-account
+column trading_accounts.extra_strategies is retired and ignored) and read their own guard mode NEW_STRATEGY_GUARDS_MODE (default off), in which only `enforce` lets them trade. STRATEGY_GUARDS_MODE then affects only EMA."""
 from __future__ import annotations
 
 import asyncio
@@ -42,12 +42,11 @@ def settings(**over):
     return make_settings(**base)
 
 
-def paper(st, email="x@example.com", extra=None, selection="manual"):
+def paper(st, email="x@example.com", selection="manual", **_ignored):
     aid = new_account(st, email=email)
     with session_scope() as s:
         a = s.get(TradingAccount, aid)
         a.bot_started_at = None  # PAPER
-        a.extra_strategies = extra
         a.pair_selection_mode = selection
     return aid
 
@@ -65,23 +64,26 @@ RSI = mk(LONG)
 
 
 # ---------------------------------------------------------------- the per-account opt-in
-def test_the_column_is_parsed_safely():
-    A = type("A", (), {})
-    a = A()
-    assert mt.account_strategies(a) == frozenset()
-    for raw_value, want in [(None, set()), ("", set()), ("rsi_mr_v1", {"rsi_mr_v1"}), (" RSI_MR_V1 , donchian_breakout_v1 ", {"rsi_mr_v1", "donchian_breakout_v1"}),
-                            ("ema_cross_atr_v1,nonsense", set()), ("rsi_mr_v1;donchian_breakout_v1", set())]:
-        a.extra_strategies = raw_value
-        assert mt.account_strategies(a) == want, raw_value
+def test_the_bot_setting_is_parsed_safely():
+    from types import SimpleNamespace
+    from mba_bot.config import parse_enabled_strategies as parse
+
+    assert mt.bot_strategies(SimpleNamespace()) == frozenset()
+    for raw_value, want in [(None, "ema"), ("", "ema"), ("rsi", "ema,rsi"), (" RSI_MR_V1 , donchian_breakout_v1 ", "ema,donchian,rsi"), ("ema,nonsense", "ema"), ("rsi;donchian", "ema"),
+                            ("donchian", "ema,donchian"), ("ema,donchian,rsi", "ema,donchian,rsi"), ("rsi,rsi,donchian", "ema,donchian,rsi")]:
+        assert parse(raw_value) == want, raw_value
+    assert mt.bot_strategies(SimpleNamespace(enabled_strategies="ema")) == frozenset()
+    assert mt.bot_strategies(SimpleNamespace(enabled_strategies="ema,rsi")) == {"rsi_mr_v1"}
+    assert mt.bot_strategies(SimpleNamespace(enabled_strategies="ema,donchian,rsi")) == {"rsi_mr_v1", "donchian_breakout_v1"}
 
 
-def test_an_account_that_is_not_opted_in_never_trades_the_new_strategies_and_keeps_the_ema_path(db, monkeypatch):
-    st = settings()
+def test_when_the_bot_has_not_enabled_them_no_account_trades_the_new_strategies_and_keeps_the_ema_path(db, monkeypatch):
+    st = settings(enabled_strategies="ema")
     rig(monkeypatch, DON)
     aid = paper(st, extra=None)
 
     async def no_multi(*a, **k):
-        raise AssertionError("the strategy-aware path ran for an account that is not opted in")
+        raise AssertionError("the strategy-aware path ran although the bot has not enabled the strategies")
 
     monkeypatch.setattr(trader, "_process_multi", no_multi)
     run_cycle(aid, st)
@@ -89,8 +91,8 @@ def test_an_account_that_is_not_opted_in_never_trades_the_new_strategies_and_kee
     assert all_trades(aid) == []
 
 
-def test_an_account_that_is_not_opted_in_keeps_auto_select(db, monkeypatch):
-    st = settings()
+def test_with_the_new_strategies_not_enabled_auto_select_is_unchanged(db, monkeypatch):
+    st = settings(enabled_strategies="ema")
     rig(monkeypatch, DON)
     calls = []
 
@@ -104,20 +106,27 @@ def test_an_account_that_is_not_opted_in_keeps_auto_select(db, monkeypatch):
     assert calls  # the Auto Select scan still runs for this paper account
 
 
-def test_an_opted_in_account_trades_and_one_that_opted_in_to_the_other_strategy_does_not(db, monkeypatch):
-    st = settings()
+def test_every_account_gets_the_same_strategies_from_the_bot_setting(db, monkeypatch):
     rig(monkeypatch, DON)
-    donchian = paper(st, "d@example.com", extra="donchian_breakout_v1")
-    rsi_only = paper(st, "r@example.com", extra="rsi_mr_v1")
-    run_cycle(donchian, st)
-    run_cycle(rsi_only, st)
-    assert [t.strategy_id for t in all_trades(donchian)] == ["donchian_breakout_v1"]
-    assert all_trades(rsi_only) == []
+    st = settings(enabled_strategies="ema,donchian")
+    one, two = paper(st, "d1@example.com"), paper(st, "d2@example.com")
+    with session_scope() as s:
+        s.get(TradingAccount, two).extra_strategies = "rsi_mr_v1"  # the retired column holds something else: it must not matter
+    run_cycle(one, st)
+    run_cycle(two, st)
+    assert [t.strategy_id for t in all_trades(one)] == ["donchian_breakout_v1"] == [t.strategy_id for t in all_trades(two)]
+    st_rsi = settings(enabled_strategies="ema,rsi")  # the setting changes for everyone: Donchian is off for both
+    three, four = paper(st_rsi, "d3@example.com"), paper(st_rsi, "d4@example.com")
+    with session_scope() as s:
+        s.get(TradingAccount, three).extra_strategies = "donchian_breakout_v1"
+    run_cycle(three, st_rsi)
+    run_cycle(four, st_rsi)
+    assert all_trades(three) == [] and all_trades(four) == []
 
 
-def test_the_entry_itself_refuses_an_account_that_is_not_opted_in(db, monkeypatch):
+def test_the_entry_itself_refuses_when_the_bot_has_not_enabled_the_strategy(db, monkeypatch):
     from mba_bot import donchian as D
-    st = settings()
+    st = settings(enabled_strategies="ema")
     client = rig(monkeypatch, DON)
     aid = paper(st, extra=None)
     sig = D.signal_from_candles(DON)
@@ -131,12 +140,12 @@ def test_the_entry_itself_refuses_an_account_that_is_not_opted_in(db, monkeypatc
     assert all_trades(aid) == []
 
 
-def test_a_live_account_ignores_the_opt_in_column(db, monkeypatch):
+def test_a_live_account_ignores_the_retired_column(db, monkeypatch):
     st = settings()
     rig(monkeypatch, DON)
     aid = new_account(st)  # LIVE
     with session_scope() as s:
-        s.get(TradingAccount, aid).extra_strategies = "rsi_mr_v1,donchian_breakout_v1"
+        s.get(TradingAccount, aid).extra_strategies = "rsi_mr_v1,donchian_breakout_v1"  # retired column: ignored
     run_cycle(aid, st, swallow=True)
     assert not [t for t in all_trades(aid) if t.strategy_id in ("rsi_mr_v1", "donchian_breakout_v1")]
 
@@ -215,26 +224,26 @@ def test_the_migration_adds_a_nullable_column_and_is_reversible(tmp_path, monkey
     assert "extra_strategies" not in cols()
 
 
-def test_an_account_opted_in_to_one_strategy_never_even_evaluates_the_other(db, monkeypatch):
+def test_a_strategy_the_bot_has_not_enabled_is_never_even_evaluated(db, monkeypatch):
     """Beyond refusing the entry: the other strategy is not asked for a signal and leaves no decision-log row for this account."""
     from mba_bot import donchian as D
     from mba_bot.models import DecisionLog
-    st = settings(trade_telemetry=True)
+    st = settings(trade_telemetry=True, enabled_strategies="ema,rsi")
     rig(monkeypatch, DON)
     asked = []
     real = D.signal_from_candles
     monkeypatch.setattr(D, "signal_from_candles", lambda *a, **k: asked.append(1) or real(*a, **k))
-    aid = paper(st, "r@example.com", extra="rsi_mr_v1")
+    aid = paper(st, "r@example.com")
     run_cycle(aid, st)
     assert asked == []
     with session_scope() as s:
         assert not [d for d in s.query(DecisionLog).filter(DecisionLog.account_id == aid).all() if d.strategy_id == "donchian_breakout_v1"]
 
 
-def test_the_rsi_entry_itself_refuses_an_account_that_is_not_opted_in(db, monkeypatch):
-    st = settings()
+def test_the_rsi_entry_itself_refuses_when_the_bot_has_not_enabled_it(db, monkeypatch):
+    st = settings(enabled_strategies="ema,donchian")
     client = rig(monkeypatch, RSI)
-    aid = paper(st, extra="donchian_breakout_v1")  # opted in to the OTHER strategy only
+    aid = paper(st)  # the bot has enabled the OTHER strategy only
     from mba_bot import rsi_mr as R
     sig = R.generate_signal(RSI)
     assert sig.side == "long"

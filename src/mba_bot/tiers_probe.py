@@ -69,10 +69,9 @@ def summarize(tiers) -> list[str]:
 
 def account_lines(session: Session) -> list[str]:
     rows = session.scalars(select(TradingAccount).where(TradingAccount.is_active.is_(True), TradingAccount.market_type == "futures").order_by(TradingAccount.id)).all()
-    out = ["active Futures accounts (short id, pair, pair selection, live key on file, strategies opted in):"]
+    out = ["active Futures accounts (short id, pair, pair selection, live key on file):"]
     for a in rows:
-        extra = (a.extra_strategies or "").strip() or "-"
-        out.append(f"  {short(a.id)}  {a.pair:<10} {a.pair_selection_mode:<6} live key {'yes' if a.has_mainnet_credential else 'no'}  strategies {extra}")
+        out.append(f"  {short(a.id)}  {a.pair:<10} {a.pair_selection_mode:<6} live key {'yes' if a.has_mainnet_credential else 'no'}")
     if len(out) == 1:
         out.append("  none")
     out.append("run again with --account <short id> [--pair XRP/USDT] to read that pair's brackets")

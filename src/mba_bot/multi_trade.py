@@ -31,11 +31,11 @@ def strategy_of(trade) -> str:
 NEW_STRATEGY_IDS = ("rsi_mr_v1", "donchian_breakout_v1")
 
 
-def account_strategies(account) -> frozenset:
-    """The new strategies this account is opted in to: the owner-set `extra_strategies` column, comma separated. NULL, empty, anything that is not a
-    known strategy id (and the EMA id, which needs no opt-in) is ignored. A paper account that is not opted in keeps the EMA path and Auto Select."""
-    raw = getattr(account, "extra_strategies", None) or ""
-    return frozenset(p for p in (part.strip().lower() for part in raw.split(",")) if p in NEW_STRATEGY_IDS)
+def bot_strategies(settings) -> frozenset:
+    """The new strategies the BOT has enabled (settings.enabled_strategies, ENABLED_STRATEGIES), the same for every account. The EMA strategy is always on and is not in the set. There is no per-account opt-in:
+    no account row, id or name is read here or anywhere a strategy is chosen (docs/safety/bot_wide_features.md)."""
+    parts = {p.strip().lower() for p in (getattr(settings, "enabled_strategies", "") or "").split(",")}
+    return frozenset(sid for sid, short in (("donchian_breakout_v1", "donchian"), ("rsi_mr_v1", "rsi")) if short in parts)
 
 
 def trading_pairs(account) -> list[str]:

@@ -126,7 +126,7 @@ def test_without_account_it_lists_accounts_by_short_id_and_makes_no_exchange_cal
     monkeypatch.setattr(exchange, "build_exchange_client", lambda **k: (_ for _ in ()).throw(AssertionError("built a client")))
     assert tiers_probe.main([]) == 0
     out = capsys.readouterr().out
-    assert aid[:8] in out and aid not in out and "SOL/USDT" in out and "auto" in out and "donchian_breakout_v1" in out
+    assert aid[:8] in out and aid not in out and "SOL/USDT" in out and "auto" in out and "donchian_breakout_v1" not in out
     assert "example.com" not in out and "owner-secret" not in out and out.count("\n  ") == 1  # one Futures account only
 
 

@@ -61,7 +61,6 @@ def paper_account(st, email="rsi@example.com", pair_list=None, market="spot", ri
         a = s.get(TradingAccount, aid)
         a.bot_started_at = None  # PAPER
         a.pair_list = pair_list
-        a.extra_strategies = "rsi_mr_v1,donchian_breakout_v1"  # opted in by the owner (audit H2)
         a.risk_pct = risk
     return aid
 
