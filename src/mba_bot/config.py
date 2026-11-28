@@ -479,6 +479,12 @@ class Settings:
     profit_lock_every_round: bool = False
     profit_move_min_interval_seconds: int = 900
     profit_move_min_improve_atr: float = 0.25
+    # The take-profit layer (docs/safety/take_profit_management.md). off (the default) | observe | paper | live. Anything else is off. take_profit_live_enabled is the separate owner switch for LIVE accounts and is false by default.
+    take_profit_mode: str = "off"
+    take_profit_live_enabled: bool = False
+    take_profit_preset: str = "example_five_step"  # the global default for an account with no config of its own (untuned example)
+    take_profit_trail_atr: float = 2.0
+    take_profit_trail_floor_r: float = 0.5
     max_open_positions: int = 1  # open positions per account (0 = no cap in the guards). Also the multi-trade setting: PAPER accounts only, clamped to 1..3 (multi_trade.py)
     max_total_risk_pct: float = 2.0  # sum of the risk % of open positions plus the new one (0 = no cap)
     strategy_daily_loss_pct: float = 0.0  # stop NEW entries for the rest of the UTC day once the day's net loss reaches this % of capital (0 = off)
@@ -751,6 +757,11 @@ def load_settings() -> Settings:
         profit_lock_every_round=_env_bool("PROFIT_LOCK_EVERY_ROUND", False),
         profit_move_min_interval_seconds=min(86_400, max(60, _env_int("PROFIT_MOVE_MIN_INTERVAL_SECONDS", 900))),
         profit_move_min_improve_atr=min(5.0, max(0.01, _env_float("PROFIT_MOVE_MIN_IMPROVE_ATR", 0.25))),
+        take_profit_mode=(os.environ.get("TAKE_PROFIT_MODE") or "off").strip().lower() if (os.environ.get("TAKE_PROFIT_MODE") or "off").strip().lower() in ("off", "observe", "paper", "live") else "off",
+        take_profit_live_enabled=_env_bool("TAKE_PROFIT_LIVE_ENABLED", False),
+        take_profit_preset=(os.environ.get("TAKE_PROFIT_PRESET") or "example_five_step").strip(),
+        take_profit_trail_atr=min(20.0, max(0.5, _env_float("TAKE_PROFIT_TRAIL_ATR", 2.0))),
+        take_profit_trail_floor_r=min(10.0, max(0.0, _env_float("TAKE_PROFIT_TRAIL_FLOOR_R", 0.5))),
         max_open_positions=min(50, max(0, _env_int("MAX_OPEN_POSITIONS", 1))),
         max_total_risk_pct=min(100.0, max(0.0, _env_float("MAX_TOTAL_RISK_PCT", 2.0))),
         strategy_daily_loss_pct=min(100.0, max(0.0, _env_float("STRATEGY_DAILY_LOSS_PCT", 0.0))),

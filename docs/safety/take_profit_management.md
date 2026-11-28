@@ -66,7 +66,7 @@ Up to five levels. Each level has:
 
 The last level closes whatever remains (its `close_pct` is ignored and shown as "rest").
 
-Validation (`take_profit.validate_config`, refuses the whole config and keeps the old one, never half-applies): 1 to 5 levels; targets strictly increasing; every target within bounds (R: 0.1 to 50; percent: 0.1 to 200); every `close_pct` within 0 to 100; the closed percentages of all levels except the last sum to at most 100; `trail_atr` within 0.5 to 20; `trail_floor_r` within 0 to 10; unknown keys refused; numbers must be finite. Settings are stored per account (`trading_accounts.take_profit_config`, JSON text, NULL means the global default preset), so they can be shown to the customer later. The global master switch is `TAKE_PROFIT_MODE`.
+Validation (`take_profit.validate_config`, refuses the whole config and keeps the old one, never half-applies): 1 to 5 levels; targets strictly increasing; every target within bounds (R: 0.1 to 50; percent: 0.1 to 200); every `close_pct` within 0 to 100; the closed percentages of all levels except the last sum to at most 100; `trail_atr` within 0.5 to 20; `trail_floor_r` within 0 to 10; unknown keys refused; numbers must be finite. Settings are stored per account (table `take_profit_settings`, JSON text, no row means the global default preset), so they can be shown to the customer later. The global master switch is `TAKE_PROFIT_MODE`.
 
 Provisional presets, **untuned**, example only, chosen for readability and not from any result:
 
@@ -74,7 +74,8 @@ Provisional presets, **untuned**, example only, chosen for readability and not f
 |---|---|
 | `example_five_step` | 1R 30% breakeven, 2R 25% previous level, 3R 20% previous level, 4R 15% previous level, 5R rest |
 | `example_three_step` | 1R 40% breakeven, 2R 30% previous level, 3R rest with trail |
-| `example_protect_only` | 1R 0% breakeven, 2R 0% previous level, 3R 0% trail (no partial close, stops only) |
+| `example_two_step` | 1.5R 50% breakeven, 3R rest (previous level) |
+| `example_protect_only` | 1R 0% breakeven, 2R 0% previous level, 3R 0% trail, and a last level at 50R (the largest allowed, never reached in practice): no partial close, stops only |
 
 ### Modes
 
@@ -87,12 +88,12 @@ Provisional presets, **untuned**, example only, chosen for readability and not f
 | `paper` | executes | executes | journal only |
 | `live` | executes | executes | executes only if `TAKE_PROFIT_LIVE_ENABLED` is true, otherwise journal only |
 
-"Journal only" writes one line per level and trade stating what the layer would have done and why, and sends nothing to the exchange. There are two independent gates: the decision function `take_profit.mode_for(settings, kind)` and a second check at the entrance of every function that can send an order or move a stop (`assert_may_execute`). Each cell of the table has a test; the tests for a LIVE trade in `off`, `observe` and `paper` assert that the fake exchange received no order and no stop call at all.
+"Journal only" writes one line per level and trade (at most once per 24 hours) stating what the layer would have done and why. It sends no order and moves no stop; the only exchange reads are the ones the profit lock already makes (the account's fee tier and funding, cached), and only after the first level has been reached. There are two independent gates: the decision function `take_profit.mode_for(settings, kind)` and a second check at the entrance of every function that can send an order or move a stop (`assert_may_execute`). Each cell of the table has a test; the tests for a LIVE trade in `off`, `observe` and `paper` assert that the fake exchange received no order and no stop call at all.
 
 ### Profit protection
 
 * After level 1 (when its action is `breakeven`) the stop goes to entry plus the cost buffer. After later levels it is ratcheted to the previous level's target or to a trailing level.
-* **Trail:** level = best price minus `max(trail_atr x ATR, trail_floor_r x R)` for a long (plus for a short). The floor keeps the stop from being placed inside normal noise. It only moves in the favourable direction and it goes through `move_stop`, so "the better stop wins" with the profit lock and the Donchian trail.
+* **Trail:** once a level whose action is `trail` has been reached, the stop is ratcheted every round from then on (not once): level = best price minus `max(trail_atr x ATR, trail_floor_r x R)` for a long (plus for a short). The floor keeps the stop from being placed inside normal noise. It only moves in the favourable direction and it goes through `move_stop`, so "the better stop wins" with the profit lock and the Donchian trail.
 * A protective stop rests at the exchange for the whole remaining position at all times: `move_stop` places and verifies the new stop before the old one is cancelled. A stop level that is at or through the current price cannot be placed and is skipped with the reason `price_through_level` (the position keeps its existing stop; closing it is the job of the profit lock or the strategy's own exit, not of this layer).
 
 ### Execution: A, B or C
@@ -120,7 +121,7 @@ New table `trade_tp_levels` (one row per trade and level, unique on `(trade_id, 
 
 `id`, `trade_id`, `level` (1 to 5), `target_kind`, `target_value`, `target_price`, `close_pct`, `stop_action`, `planned_qty`, `state` (`pending`, `sent`, `filled`, `failed`, `skipped`, `merged`), `reason` (short code), `attempts`, `client_order_id`, `order_id`, `filled_qty`, `avg_price`, `fee_quote`, `fee_asset`, `funding_alloc`, `gross_pnl`, `net_pnl`, `late` (bool), `stop_state` (`none_needed`, `pending`, `done`, `failed`), `stop_price`, `created_at`, `updated_at`.
 
-Plus one column on `trading_accounts` (`take_profit_config`, JSON text) and one on `trades` (`tp_realized_pnl`, used by PAPER trades, whose quantity is reduced on a partial).
+A second new table `take_profit_settings` (`account_id`, `config` JSON text, `updated_at`) holds an account's own levels; no row means the global default preset. **No existing table gets a new column**, so the code is safe to deploy before the migration is run while the mode is `off`, and with the tables missing the layer does nothing in any mode and says so in the journal. A PAPER trade's quantity is reduced by each partial and its final result adds the realised partials (read from the rows).
 
 Rows for all levels are written (with their planned quantities after the minimum rules) before the first order of the trade. A row is moved to `sent` and committed BEFORE its order is sent.
 
@@ -168,9 +169,9 @@ The minimum quantity, step, and minimum notional are constraints, never an input
 
 * Unit and fake-exchange tests for every rule above, restart in the middle of a sequence, duplicate prevention, partial fills, rejected orders, a gap through several levels, a failing stop update, a hand-changed position, all four modes and all three trade kinds. Counts are in the PR.
 * `ops/testnet/check_take_profit.py`: owner-run, hidden-prompt Demo Trading keys, sandbox only, one minimum position: partial `reduceOnly` close, stop resize (including what Binance does with an oversized `reduceOnly` stop), duplicate attempt, cleanup.
-* Historical simulation: private repository only (`Gidoty/mba-bot-handoff`, branch `research/take-profit-sim`). Nothing from it appears here.
+* Historical simulation: done in a private repository, never in this one. Nothing from it appears here (no figures, no hashes, no results).
 * Paper run: after the owner has merged and deployed with everything OFF, he sets `TAKE_PROFIT_MODE=paper` for PAPER accounts. `ops/reports/take_profit_report.py` (read only) prints each level hit, each partial, the remaining size, the stop moves and the net result.
 
 ## What is OFF by default
 
-`TAKE_PROFIT_MODE=off`, `TAKE_PROFIT_LIVE_ENABLED=false`, no per-account config. With these values no code of the layer sends anything for any account. The new database table and the two new columns are inert until the owner runs the migration.
+`TAKE_PROFIT_MODE=off`, `TAKE_PROFIT_LIVE_ENABLED=false`, no per-account config. With these values no code of the layer sends anything for any account. The two new database tables are inert until the owner runs the migration (`c5e8a2f4b7d1`, after a backup, restart gate first). The mode must not be switched on before it has run.
