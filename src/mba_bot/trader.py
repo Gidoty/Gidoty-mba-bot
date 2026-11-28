@@ -431,7 +431,7 @@ async def _live_equity(session, account: TradingAccount, client) -> tuple[float 
     try:
         positions: list[tuple[float, float]] | None = None
         if account.market_type == "spot":
-            session.flush()  # the cycle's own changes (a trade closed a moment ago) must be visible to this query
+            session.commit()  # the cycle's own changes (a trade closed a moment ago) must be visible to this query; a COMMIT, not a flush: a flush would keep the write lock across the ticker reads below
             held = [t for t in list_open_trades(session, account.id) if not t.is_paper]
             if any(t.status not in _SPOT_HELD_STATES for t in held):
                 return None, "position_state_unknown"
@@ -497,6 +497,7 @@ async def _account_total_stop_check(session, account: TradingAccount, client, se
     logger.warning("account %s: total loss stop: down %.2f%% from the reference equity, limit %.2f%%; no new entries until the customer resets it", account.id, stop.loss_pct, threshold)
     account.last_error = account_loss.CUSTOMER_MESSAGE_TOTAL_STOP
     account.last_error_at = now
+    session.commit()  # the stop row's flush took the write lock: commit before the alert is sent, never hold it across the send
     await _notify_safe(notifier, account, f"MBA Bot: {account_loss.CUSTOMER_MESSAGE_TOTAL_STOP} (down {stop.loss_pct:.1f}%, limit {threshold:g}%)")
     return _TotalCheck("stopped_new", "", stop)
 
@@ -520,6 +521,7 @@ async def _account_loss_check(session, account: TradingAccount, client, settings
     if equity is None:
         return _LossCheck("paused", reason, existing) if existing is not None else _LossCheck("unreadable", reason)
     row = account_loss.record_sample(session, account.id, equity, now, tz)  # keeps sampling during a pause so the next day can start from it
+    session.commit()  # the sample's flush took the write lock: commit now, so it is not held across the exchange reads and the alert that follow
     if existing is not None:
         return _LossCheck("paused", "", existing, bool(row.approximate))
     hit = account_loss.daily_loss_hit(start_equity=row.start_equity, equity=equity, limit_usd=limit)
@@ -529,6 +531,7 @@ async def _account_loss_check(session, account: TradingAccount, client, settings
     logger.warning("account %s: daily loss pause (%s) loss %.2f USDT limit %g USDT; no new entries until %s", account.id, pause.day_key, hit.loss_usd, limit, pause.ends_at.isoformat())
     account.last_error = account_loss.CUSTOMER_MESSAGE_PAUSE
     account.last_error_at = now
+    session.commit()  # the pause row's flush took the write lock: commit before the alert is sent, never hold it across the send
     await _notify_safe(notifier, account, account_loss.pause_message(loss_usd=hit.loss_usd, reference_equity=account.loss_reference_equity, equity=equity))
     return _LossCheck("paused_new", "", pause, bool(row.approximate))
 
@@ -621,7 +624,7 @@ async def _foreign_order_check(session, account: TradingAccount, client, setting
         if last is not None and started - last < settings.foreign_order_check_minutes * 60.0:
             return
         _foreign_last[account.id] = started
-        session.flush()
+        session.commit()  # makes the cycle's own changes visible to the query below; a COMMIT, not a flush: a flush would keep the write lock across the exchange reads that follow
         trades = [t for t in list_open_trades(session, account.id) if not t.is_paper]
         pairs = {t.pair or account.pair for t in trades}
         universe = {account.pair, *pairs, *manual_pairs(account.market_type, futures_expansion=settings.futures_pair_expansion)}
