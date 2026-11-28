@@ -211,10 +211,12 @@ def parse_smtp_security(raw: str | None) -> str:
     return value if value in ("ssl", "none") else "starttls"
 
 
-def parse_new_account_strategies(raw: str | None) -> str:
-    """ema_only (default) | ema_donchian | ema_rsi | ema_donchian_rsi. Anything else is ema_only: a typo never opts new accounts in to a strategy."""
-    value = (raw or "").strip().lower()
-    return value if value in ("ema_donchian", "ema_rsi", "ema_donchian_rsi") else "ema_only"
+def parse_enabled_strategies(raw: str | None) -> str:
+    """The strategies the whole bot may trade (docs/safety/bot_wide_features.md): a comma separated list of ema, donchian, rsi (the full ids are accepted too). EMA is always on. Unset, empty or a token that is
+    not one of the three is ignored, so a typo can never enable a strategy: the default is `ema` (EMA only). The result is canonical: `ema`, `ema,donchian`, `ema,rsi` or `ema,donchian,rsi`."""
+    names = {"ema": "ema", "ema_cross_atr_v1": "ema", "donchian": "donchian", "donchian_breakout_v1": "donchian", "rsi": "rsi", "rsi_mr_v1": "rsi"}
+    got = {names[t] for t in ((p.strip().lower()) for p in (raw or "").split(",")) if t in names}
+    return ",".join(["ema"] + [n for n in ("donchian", "rsi") if n in got])
 
 
 def parse_guard_mode(raw: str | None) -> str:
@@ -555,10 +557,8 @@ class Settings:
     email_verify_ttl_hours: int = 48
     # Strategy availability (docs/safety/strategy_availability.md), all off or EMA-only by default. Which of the extra strategies a customer may CHOOSE, what a NEW account starts with, and whether customers can choose at
     # all. None of these switches a strategy on for trading: the live switches (LIVE_RSI_MR, LIVE_DONCHIAN) stay where they are.
-    customer_strategy_choice: bool = False
-    strategy_donchian_available: bool = False
-    strategy_rsi_available: bool = False
-    new_account_strategies: str = "ema_only"  # ema_only | ema_donchian | ema_rsi | ema_donchian_rsi
+    # Which strategies the WHOLE BOT may trade, the same for every account (docs/safety/bot_wide_features.md). `ema` (EMA only) by default; `ema,donchian,rsi` allows all three. There is no per-account opt-in.
+    enabled_strategies: str = "ema"
     # Customer status line (docs/safety/health_and_status.md): False = off (default), GET /api/account/status-line answers 404.
     status_line: bool = False
     subscription_billing_enabled: bool = False
@@ -817,10 +817,7 @@ def load_settings() -> Settings:
         email_http_key=os.environ.get("EMAIL_HTTP_KEY") or None,
         email_reset_ttl_minutes=min(120, max(5, _env_int("EMAIL_RESET_TTL_MINUTES", 30))),
         email_verify_ttl_hours=min(168, max(1, _env_int("EMAIL_VERIFY_TTL_HOURS", 48))),
-        customer_strategy_choice=_env_bool("CUSTOMER_STRATEGY_CHOICE", False),
-        strategy_donchian_available=_env_bool("STRATEGY_DONCHIAN_AVAILABLE", False),
-        strategy_rsi_available=_env_bool("STRATEGY_RSI_AVAILABLE", False),
-        new_account_strategies=parse_new_account_strategies(os.environ.get("NEW_ACCOUNT_STRATEGIES")),
+        enabled_strategies=parse_enabled_strategies(os.environ.get("ENABLED_STRATEGIES")),
         status_line=_env_bool("STATUS_LINE", False),
         subscription_billing_enabled=_env_bool("SUBSCRIPTION_BILLING_ENABLED", False),
         paystack_renewal_reconcile=_env_bool("PAYSTACK_RENEWAL_RECONCILE", False),

@@ -90,6 +90,9 @@ def make_settings(**overrides) -> Settings:
         # is safe only at 1x leverage: that is the fixtures' leverage (futures_client below).
         protection_precheck_mode="enforce",
         protection_fail_limit_mode="enforce",
+        # The bot enables strategies for every account at once (docs/safety/bot_wide_features.md). The live-path tests turn all three on, as the old per-account opt-in did for their accounts; the tests that
+        # check "not enabled" pass enabled_strategies="ema".
+        enabled_strategies="ema,donchian,rsi",
     )
     return dataclasses.replace(base, **overrides)
 

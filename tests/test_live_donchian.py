@@ -255,12 +255,11 @@ def st(**over):
 _n = __import__("itertools").count()
 
 
-def live_account(settings, *, market="futures", opted=True, **kw):
+def live_account(settings, *, market="futures", opted=True, **kw):  # `opted` is ignored: the bot setting (ENABLED_STRATEGIES) decides for every account
     kw.setdefault("email", f"ldon{next(_n)}@example.com")
     aid = new_account(settings, market_type=market, **kw)
     with session_scope() as s:
         a = s.get(TradingAccount, aid)
-        a.extra_strategies = "donchian_breakout_v1" if opted else None
     return aid
 
 
@@ -299,12 +298,12 @@ def test_an_opted_in_live_account_enters_a_breakout_with_a_verified_protective_s
     assert any("[LIVE] Entered LONG" in x and "Strategy: donchian_breakout_v1" in x for x in n.texts)
 
 
-def test_a_not_opted_in_account_and_missing_guards_take_nothing(db, monkeypatch):
-    for over, opted in (({}, False), ({"donchian_enabled": False}, True), ({"new_strategy_guards_mode": "observe"}, True), ({"fee_guard_margin": 0.0}, True)):
+def test_a_bot_that_has_not_enabled_donchian_and_missing_guards_take_nothing(db, monkeypatch):
+    for over in ({"enabled_strategies": "ema"}, {"enabled_strategies": "ema,rsi"}, {"donchian_enabled": False}, {"new_strategy_guards_mode": "observe"}, {"fee_guard_margin": 0.0}):
         settings, client = setup(monkeypatch, **over)
-        aid = live_account(settings, opted=opted)
+        aid = live_account(settings)
         run_cycle(aid, settings)
-        assert all_trades(aid) == [] and client.orders == {}, (over, opted)
+        assert all_trades(aid) == [] and client.orders == {}, over
 
 
 def test_donchian_has_priority_over_ema_for_the_one_live_slot(db, monkeypatch):

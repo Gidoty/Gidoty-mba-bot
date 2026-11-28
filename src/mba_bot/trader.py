@@ -1013,7 +1013,7 @@ def _auto_new_strategies(settings: Settings, account, is_paper: bool) -> list[st
     between them and has its own scan). Empty for a paper account, a manual account and any account that has not opted in: for those nothing in the Auto Select flow differs from before."""
     if is_paper or account.pair_selection_mode != "auto":
         return []
-    opted = multi_trade.account_strategies(account)
+    opted = multi_trade.bot_strategies(settings)
     out = []
     if settings.live_donchian and settings.donchian_enabled and donchian.STRATEGY_ID in opted:
         out.append(donchian.STRATEGY_ID)
@@ -1092,7 +1092,7 @@ def _ledger_not_evaluated(session, settings: Settings, account, *, is_paper: boo
     try:
         if is_paper:
             return
-        opted = multi_trade.account_strategies(account)
+        opted = multi_trade.bot_strategies(settings)
         for sid, on, tfs in ((donchian.STRATEGY_ID, settings.live_donchian and settings.donchian_enabled, settings.donchian_timeframe), (rsi_mr.STRATEGY_ID, settings.live_rsi_mr and settings.rsi_mr_enabled, settings.rsi_mr_timeframe)):
             if on and sid in opted and sid not in (evaluated or ()):
                 tf, _ = rsi_mr.normalize_timeframe(tfs)
@@ -1165,7 +1165,7 @@ async def _maybe_enter(session, account, client, signal, current_price, settings
     strategy_id = rsi_mr.STRATEGY_ID if is_rsi else (donchian.STRATEGY_ID if is_don else multi_trade.EMA_STRATEGY_ID)
     if is_don:
         # donchian_breakout_v1 is paper only unless LIVE_DONCHIAN is on (default off): then an opted-in LIVE or DEMO account may enter, with every guard an EMA entry has (docs/safety/live_donchian.md).
-        if ((not is_paper and not settings.live_donchian) or not settings.donchian_enabled or donchian.STRATEGY_ID not in multi_trade.account_strategies(account)
+        if ((not is_paper and not settings.live_donchian) or not settings.donchian_enabled or donchian.STRATEGY_ID not in multi_trade.bot_strategies(settings)
                 or signal.side not in ("long", "short") or signal.stop is None):
             return
         if signal.side == "short" and account.market_type != "futures":
@@ -1173,7 +1173,7 @@ async def _maybe_enter(session, account, client, signal, current_price, settings
         side = signal.side
     elif is_rsi:
         # rsi_mr_v1 is paper only unless LIVE_RSI_MR is on (default off): then an opted-in LIVE or DEMO account may enter, with every guard an EMA entry has (docs/safety/live_rsi.md).
-        if ((not is_paper and not settings.live_rsi_mr) or not settings.rsi_mr_enabled or rsi_mr.STRATEGY_ID not in multi_trade.account_strategies(account)
+        if ((not is_paper and not settings.live_rsi_mr) or not settings.rsi_mr_enabled or rsi_mr.STRATEGY_ID not in multi_trade.bot_strategies(settings)
                 or signal.side not in ("long", "short")):
             return
         if signal.side == "short" and account.market_type != "futures":
@@ -1592,7 +1592,7 @@ def _use_multi(account: TradingAccount, settings: Settings, is_paper: bool, open
         return True
     if not is_paper or any(not t.is_paper for t in open_trades):
         return False
-    opted = multi_trade.account_strategies(account)
+    opted = multi_trade.bot_strategies(settings)
     if (settings.donchian_enabled and donchian.STRATEGY_ID in opted) or (settings.rsi_mr_enabled and rsi_mr.STRATEGY_ID in opted):
         return True  # the new strategies run only on this path, only for PAPER accounts the owner opted in (audit H2); others keep the EMA path and Auto Select
     return multi_trade.configured_cap(settings.max_open_positions) > 1 and len(multi_trade.trading_pairs(account)) > 1
@@ -1691,7 +1691,7 @@ async def _process_multi(session, account, client, open_trades: list[Trade], set
         """The EMA signal for a pair's raw candles; with EMA_CLOSED_CANDLE_ONLY on, from the closed ones only. Prices stay from the raw list."""
         return _ema_generate(_ema_signal_candles(candles, settings, now_ms), settings)
 
-    opted = multi_trade.account_strategies(account)
+    opted = multi_trade.bot_strategies(settings)
     rsi_on = settings.rsi_mr_enabled and rsi_mr.STRATEGY_ID in opted
     rsi_p = _rsi_params(settings)
     rsi_tf, _ = rsi_mr.normalize_timeframe(settings.rsi_mr_timeframe)  # the same value is asked of the exchange and used for the closed-candle test
@@ -1906,7 +1906,7 @@ async def _live_donchian_entry(session, account, client, settings: Settings, not
     """LIVE_DONCHIAN only (default off). Looks for a Donchian breakout entry on the account's pair from CLOSED candles, only if the account is opted in (extra_strategies). The entry goes through
     `_maybe_enter` exactly like an EMA entry (kill switch, daily dollar limit, 50% total stop, guards in enforce and the fee guard, pre-entry protection check, leverage cap, risk per trade, the protective
     stop placed and verified right after the fill). Spot is long only."""
-    if not settings.donchian_enabled or donchian.STRATEGY_ID not in multi_trade.account_strategies(account):
+    if not settings.donchian_enabled or donchian.STRATEGY_ID not in multi_trade.bot_strategies(settings):
         return
     if list_open_trades(session, account.id):
         return
@@ -1971,7 +1971,7 @@ async def _live_rsi_entry(session, account, client, settings: Settings, notifier
     """LIVE_RSI_MR only (default off). Looks for an RSI mean-reversion entry on the account's pair from CLOSED candles, only if the account is opted in (extra_strategies) and EMA took no entry this
     cycle (one live slot, EMA first). The entry itself goes through `_maybe_enter` exactly like an EMA entry: kill switch, daily dollar limit and 50% total stop, strategy guards (enforce) and fee guard,
     pre-entry protection check, leverage cap, risk per trade (the smaller of the account's and RSI_MR_RISK_PCT), the protective stop placed and verified right after the fill."""
-    if not settings.rsi_mr_enabled or rsi_mr.STRATEGY_ID not in multi_trade.account_strategies(account):
+    if not settings.rsi_mr_enabled or rsi_mr.STRATEGY_ID not in multi_trade.bot_strategies(settings):
         return
     if list_open_trades(session, account.id):
         return  # a trade is open (EMA just opened one, or one was already running): one live slot
@@ -2150,7 +2150,7 @@ async def _process_live_multi(session, account, client, live_trades: list[Trade]
     if len(open_now) < slots:
         taken = {t.pair or account.pair for t in open_now}
         free_pairs = [p for p in live_multi.live_pairs(account) if p not in taken]
-        opted = multi_trade.account_strategies(account)
+        opted = multi_trade.bot_strategies(settings)
         order = (
             ([donchian.STRATEGY_ID] if (settings.live_donchian and settings.donchian_enabled and donchian.STRATEGY_ID in opted) else [])
             + [multi_trade.EMA_STRATEGY_ID]

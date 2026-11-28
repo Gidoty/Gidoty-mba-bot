@@ -54,7 +54,6 @@ def setup(monkeypatch, rows_after, *, strategy, entry, stop, **over):
     aid = new_account(st)  # LIVE mode
     with session_scope() as s:
         a = s.get(TradingAccount, aid)
-        a.extra_strategies = "rsi_mr_v1,donchian_breakout_v1"
         s.add(Trade(account_id=aid, side="long", is_paper=True, entry_price=entry, quantity=1.0, stop_loss_price=stop, status="open", pair="BTC/USDT", strategy_id=strategy,
                     opened_at=datetime.fromtimestamp((end - len(rows_after) * HOUR - 5000) / 1000, tz=U)))
     return st, client, aid, seen

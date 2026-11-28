@@ -69,7 +69,6 @@ def test_donchian_and_rsi_exits_survive_failed_messages_too(db, monkeypatch):
         a = s.get(TradingAccount, aid)
         a.bot_started_at = None
         a.pair_list = "ETH/USDT,BNB/USDT"
-        a.extra_strategies = "rsi_mr_v1,donchian_breakout_v1"
         for pair, strat in (("BTC/USDT", "donchian_breakout_v1"), ("ETH/USDT", "rsi_mr_v1"), ("BNB/USDT", "donchian_breakout_v1")):
             s.add(Trade(account_id=aid, side="long", is_paper=True, entry_price=103.0, quantity=1.0, stop_loss_price=100.0, status="open", pair=pair, strategy_id=strat,
                         opened_at=datetime.fromtimestamp(opened, tz=timezone.utc)))

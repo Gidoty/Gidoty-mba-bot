@@ -203,8 +203,6 @@ def test_donchian_has_priority_over_ema_across_pairs(db, monkeypatch):
     pairs = {"BTC/USDT": (BULLISH_OHLCV, None), "ETH/USDT": (don, 103.0)}  # EMA is bullish on BTC, a Donchian breakout is on ETH
     client = rig(monkeypatch, settings, pairs=pairs)
     aid = multi_account(settings, slots=2, pairs="ETH/USDT")
-    with session_scope() as s:
-        s.get(TradingAccount, aid).extra_strategies = "donchian_breakout_v1"
     run_cycle(aid, settings)
     first = all_trades(aid)
     assert len(first) == 1 and first[0].pair == "ETH/USDT" and first[0].strategy_id == "donchian_breakout_v1"  # Donchian before EMA

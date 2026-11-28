@@ -18,7 +18,7 @@ from ...botcode import assign_unique_bot_code
 from ...config import Settings, manual_pairs
 from ...crypto_utils import decrypt, encrypt
 from ...db import get_open_trade, list_open_trades
-from ...multi_trade import strategy_of
+from ...multi_trade import bot_strategies, strategy_of
 from ...models import PROTECTION_PROTECTED, TRADE_ATTENTION
 from ...legal import RISK_DISCLOSURE_VERSION, has_current_acceptance, record_acceptance
 from ... import setup_advice, account_loss, daily_limit, demo as demo_module, live_multi, risk_limits, small_capital
@@ -335,7 +335,6 @@ def create_account(
         risk_pct=risk_pct,
         trial_ends_at=start_trial(trial_days=settings.trial_days),
         paper_balance=settings.paper_starting_balance,
-        extra_strategies=strategy_availability.default_for_new(settings),  # None unless the operator chose another default and made it available
     )
     db.add(account)
     db.flush()
@@ -537,7 +536,7 @@ def _advice(customer: Customer, db: Session, settings: Settings, body: AdviceReq
     facts = setup_advice.Facts(
         switch_multi=settings.live_multi_position, risk_pct_max=settings.risk_pct_max, max_notional_multiplier=settings.max_notional_multiplier,
         futures_max_leverage=settings.futures_max_leverage, live_total_risk_cap_pct=settings.live_total_risk_cap_pct, donchian_risk_pct=settings.donchian_risk_pct,
-        rsi_risk_pct=settings.rsi_mr_risk_pct, rsi_live=settings.live_rsi_mr, donchian_live=settings.live_donchian, daily_limit_now=r.amount,
+        rsi_risk_pct=settings.rsi_mr_risk_pct, rsi_live=settings.live_rsi_mr, donchian_live=settings.live_donchian, strategies_enabled=bot_strategies(settings), daily_limit_now=r.amount,
         reference_value=daily_limit.reference_value(account, db),
         acks_on_file={t: has_current_acceptance(db, customer_id=customer.id, document_type=t, version=risk_limits.ACK_VERSION) for t in (risk_limits.ACK_HIGH, risk_limits.ACK_VERY_HIGH)},
         pair_min_notional={k: v.min_notional for k, v in cached_pairs.items() if v.listed and v.min_notional is not None},
@@ -1030,7 +1029,7 @@ async def test_credentials(
     return CredentialTestOut(ok=True, message="Connection verified.")
 
 
-# --- /api/account/strategies: which strategies this customer may choose (docs/safety/strategy_availability.md). Choosing never switches a strategy on for trading: the operator's live switches decide that. ---
+# --- /api/account/strategies: which strategies the bot trades (docs/safety/bot_wide_features.md). Read only: the bot enables strategies for every account at once (ENABLED_STRATEGIES); an account cannot choose. ---
 _STRATEGY_TEXT = {
     "ema_cross_atr_v1": "Follows a trend: opens a trade when a fast and a slow moving average cross. Always on for every account.",
     "donchian_breakout_v1": "Opens a trade when the price breaks out of its recent range, and trails the stop.",
@@ -1038,34 +1037,20 @@ _STRATEGY_TEXT = {
 }
 
 
-def _strategies_out(account, settings: Settings) -> dict:
+def _strategies_out(settings: Settings) -> dict:
     live = {"donchian_breakout_v1": settings.live_donchian, "rsi_mr_v1": settings.live_rsi_mr}
-    avail = strategy_availability.available(settings)
+    on = strategy_availability.enabled(settings)
     return {
-        "can_choose": settings.customer_strategy_choice,
-        "selected": list(strategy_availability.selection(account)),
-        "strategies": [{"id": sid, "name": strategy_availability.NAMES[sid], "description": _STRATEGY_TEXT[sid], "available": sid in avail, "trades_live_now": True if sid == "ema_cross_atr_v1" else bool(live[sid])} for sid in strategy_availability.NAMES],
+        "can_choose": False,
+        "selected": list(on),
+        "strategies": [{"id": sid, "name": strategy_availability.NAMES[sid], "description": _STRATEGY_TEXT[sid], "available": sid in on, "trades_live_now": True if sid == "ema_cross_atr_v1" else (sid in on and bool(live[sid]))} for sid in strategy_availability.NAMES],
     }
 
 
 @router.get("/strategies")
 def get_strategies(customer: Customer = Depends(require_legal_acceptance), settings: Settings = Depends(get_settings)) -> dict:
-    return _strategies_out(_require_account(customer), settings)
-
-
-@router.put("/strategies")
-def put_strategies(body: dict, customer: Customer = Depends(require_legal_acceptance), db: Session = Depends(get_db), settings: Settings = Depends(get_settings)) -> dict:
-    if not settings.customer_strategy_choice:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Choosing strategies is not switched on for customers.")
-    account = _require_account(customer)
-    try:
-        value = strategy_availability.validate_customer_choice(settings, body.get("strategies"))
-    except strategy_availability.ChoiceError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
-    if list_open_trades(db, account.id):
-        raise HTTPException(status.HTTP_409_CONFLICT, "You have a trade open. Change this after it has closed.")
-    account.extra_strategies = value
-    return _strategies_out(account, settings)
+    _require_account(customer)
+    return _strategies_out(settings)
 
 
 # --- /api/account/status-line: one plain sentence about the bot (docs/safety/health_and_status.md). STATUS_LINE off (default): the route does not exist (404). Reads only. ---

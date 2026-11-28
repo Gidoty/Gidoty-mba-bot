@@ -25,7 +25,7 @@ os.environ["POLL_INTERVAL_SECONDS"] = "3600"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from mba_bot import multi_trade, setup_advice as sa, strategy_availability as sv  # noqa: E402
+from mba_bot import multi_trade, setup_advice as sa, strategy_availability as sv  # noqa: E402  (sv: unused but kept for the module's imports)
 from mba_bot.api.app import app  # noqa: E402
 from mba_bot.api.deps import get_settings  # noqa: E402
 from mba_bot.config import load_settings  # noqa: E402
@@ -64,125 +64,37 @@ def _account(email) -> TradingAccount:
 
 
 # ---------------------------------------------------------------- defaults
-def test_everything_is_off_or_ema_only_by_default():
-    s = load_settings()
-    assert (s.customer_strategy_choice, s.strategy_donchian_available, s.strategy_rsi_available, s.new_account_strategies) == (False, False, False, "ema_only")
-    assert sv.available(s) == ("ema_cross_atr_v1",) and sv.default_for_new(s) is None
+def test_the_strategy_setting_is_one_bot_level_value_with_ema_only_as_the_default(monkeypatch):
+    monkeypatch.delenv("ENABLED_STRATEGIES", raising=False)
+    assert load_settings().enabled_strategies == "ema"
+    for raw_value, want in [("ema,donchian,rsi", "ema,donchian,rsi"), (" RSI ", "ema,rsi"), ("typo", "ema"), ("", "ema")]:
+        monkeypatch.setenv("ENABLED_STRATEGIES", raw_value)
+        assert load_settings().enabled_strategies == want
+    for gone in ("customer_strategy_choice", "strategy_donchian_available", "strategy_rsi_available", "new_account_strategies"):
+        assert not hasattr(load_settings(), gone)
 
 
-def test_a_typo_in_the_default_for_new_accounts_is_ema_only_and_a_valid_value_is_read(monkeypatch):
-    for raw in ("rsi", "", "everything", "ema_rsi,donchian"):
-        monkeypatch.setenv("NEW_ACCOUNT_STRATEGIES", raw)
-        assert load_settings().new_account_strategies == "ema_only", raw
-    monkeypatch.setenv("NEW_ACCOUNT_STRATEGIES", " EMA_RSI ")
-    assert load_settings().new_account_strategies == "ema_rsi"
-
-
-def test_a_new_account_gets_the_default_only_for_available_strategies():
-    base = load_settings()
-    assert sv.default_for_new(dataclasses.replace(base, new_account_strategies="ema_donchian_rsi")) is None  # nothing is available
-    assert sv.default_for_new(dataclasses.replace(base, new_account_strategies="ema_donchian_rsi", strategy_rsi_available=True)) == RSI
-    both = dataclasses.replace(base, new_account_strategies="ema_donchian_rsi", strategy_rsi_available=True, strategy_donchian_available=True)
-    assert sv.default_for_new(both) == f"{DON},{RSI}"
-    assert sv.default_for_new(dataclasses.replace(base, new_account_strategies="ema_only", strategy_rsi_available=True)) is None
-
-
-def test_account_creation_uses_the_default_and_an_unchanged_service_creates_ema_only_accounts():
+def test_the_list_shows_the_bots_set_and_no_customer_can_choose(monkeypatch):
+    _override(enabled_strategies="ema,donchian")
     with TestClient(app, base_url="https://testserver") as c:
-        e1 = _signup(c)
-        assert _account(e1).extra_strategies is None
-    _override(new_account_strategies="ema_donchian", strategy_donchian_available=True)
-    with TestClient(app, base_url="https://testserver") as c:
-        e2 = _signup(c)
-        assert _account(e2).extra_strategies == DON
-    _override(new_account_strategies="ema_donchian")  # chosen as the default but not available
-    with TestClient(app, base_url="https://testserver") as c:
-        assert _account(_signup(c)).extra_strategies is None
+        _signup(c)
+        out = c.get("/api/account/strategies").json()
+        assert out["can_choose"] is False and out["selected"] == ["ema_cross_atr_v1", "donchian_breakout_v1"]
+        assert {s["id"]: s["available"] for s in out["strategies"]} == {"ema_cross_atr_v1": True, "donchian_breakout_v1": True, "rsi_mr_v1": False}
+        assert c.put("/api/account/strategies", json={"strategies": ["rsi_mr_v1"]}).status_code in (404, 405)
+        assert c.get("/api/account/strategies").json() == out
+
+
+def test_the_operator_table_has_the_one_setting_and_not_the_retired_ones():
+    from mba_bot import operator_settings as ops
+
+    assert "enabled_strategies" in ops.ALLOWLIST and ops.ALLOWLIST["enabled_strategies"].default == "ema"
+    assert set(ops.ALLOWLIST["enabled_strategies"].choices) == {"ema", "ema,donchian", "ema,rsi", "ema,donchian,rsi"}
+    for gone in ("customer_strategy_choice", "strategy_donchian_available", "strategy_rsi_available", "new_account_strategies"):
+        assert gone not in ops.ALLOWLIST
 
 
 # ---------------------------------------------------------------- the customer routes
-def test_the_list_says_what_is_available_selected_and_whether_it_trades_live(monkeypatch):
-    _override(strategy_rsi_available=True, live_rsi_mr=True)
-    with TestClient(app, base_url="https://testserver") as c:
-        _signup(c)
-        body = c.get("/api/account/strategies").json()
-        assert body["can_choose"] is False and body["selected"] == ["ema_cross_atr_v1"]
-        by = {s["id"]: s for s in body["strategies"]}
-        assert by["ema_cross_atr_v1"]["available"] and by[RSI]["available"] and not by[DON]["available"]
-        assert by[RSI]["trades_live_now"] is True and by[DON]["trades_live_now"] is False
-        assert all("buy" not in s["description"].lower() for s in body["strategies"])
-
-
-def test_choosing_needs_the_switch_the_availability_and_no_open_trade():
-    from admin_support import mk_trade
-
-    with TestClient(app, base_url="https://testserver") as c:
-        email = _signup(c)
-        assert c.put("/api/account/strategies", json={"strategies": []}).status_code == 403  # switch off
-        _override(customer_strategy_choice=True, strategy_donchian_available=True)
-        assert c.put("/api/account/strategies", json={"strategies": [DON]}).json()["selected"] == ["ema_cross_atr_v1", DON]
-        assert _account(email).extra_strategies == DON
-        assert c.put("/api/account/strategies", json={"strategies": [RSI]}).status_code == 422  # not available
-        assert c.put("/api/account/strategies", json={"strategies": ["nope"]}).status_code == 422
-        assert c.put("/api/account/strategies", json={"strategies": [DON, DON]}).status_code == 422
-        assert c.put("/api/account/strategies", json={"strategies": "x"}).status_code == 422
-        assert c.put("/api/account/strategies", json={"strategies": [DON, RSI, "ema_cross_atr_v1", "x"]}).status_code == 422
-        assert _account(email).extra_strategies == DON  # every refusal left it alone
-        with session_scope() as s:
-            mk_trade(s, s.get(TradingAccount, _account(email).id), status="open", paper=False, pnl=None)
-        r = c.put("/api/account/strategies", json={"strategies": []})
-        assert r.status_code == 409 and _account(email).extra_strategies == DON
-    with TestClient(app, base_url="https://testserver") as anon:
-        assert anon.put("/api/account/strategies", json={"strategies": []}).status_code == 401
-
-
-def test_choosing_ema_only_clears_the_extras_and_the_choice_writes_nothing_else():
-    _override(customer_strategy_choice=True, strategy_donchian_available=True, strategy_rsi_available=True)
-    with TestClient(app, base_url="https://testserver") as c:
-        email = _signup(c)
-        before = {k: getattr(_account(email), k) for k in ("pair", "market_type", "risk_pct", "is_active", "max_leverage", "allocated_capital", "bot_started_at", "live_trading_enabled_at")}
-        c.put("/api/account/strategies", json={"strategies": [RSI, DON]})
-        assert set(multi_trade.account_strategies(_account(email))) == {RSI, DON}
-        r = c.put("/api/account/strategies", json={"strategies": ["ema_cross_atr_v1"]})
-        assert r.json()["selected"] == ["ema_cross_atr_v1"] and _account(email).extra_strategies is None
-        assert {k: getattr(_account(email), k) for k in before} == before
-
-
-def test_availability_never_changes_an_account_already_set_up_or_decides_what_trades():
-    with TestClient(app, base_url="https://testserver") as c:
-        email = _signup(c)
-    with session_scope() as s:
-        s.get(TradingAccount, _account(email).id).extra_strategies = RSI
-    _override(strategy_rsi_available=False, strategy_donchian_available=False, new_account_strategies="ema_only")
-    assert set(multi_trade.account_strategies(_account(email))) == {RSI}  # still opted in; whether it trades is the live switch's job
-    with TestClient(app, base_url="https://testserver") as c:
-        c.cookies.clear()
-    import inspect
-    from mba_bot import trader, scheduler
-
-    for mod in (trader, scheduler):
-        assert "strategy_availability" not in inspect.getsource(mod)
-
-
-def test_the_operator_table_drives_the_same_values(tmp_path):
-    from mba_bot import operator_settings as O
-
-    base = load_settings()
-    with session_scope() as s:
-        s.merge(OperatorSetting(key="strategy_donchian_available", value="true"))
-        s.merge(OperatorSetting(key="new_account_strategies", value="ema_donchian"))
-        s.merge(OperatorSetting(key="customer_strategy_choice", value="true"))
-    O.reset_cache()
-    eff = O.effective_settings(base)
-    assert sv.available(eff) == ("ema_cross_atr_v1", DON) and sv.default_for_new(eff) == DON and eff.customer_strategy_choice is True
-    assert {"customer_strategy_choice", "strategy_donchian_available", "strategy_rsi_available"} <= set(O.customer_view(base))
-    assert "new_account_strategies" not in O.customer_view(base)
-    with session_scope() as s:
-        for k in ("strategy_donchian_available", "new_account_strategies", "customer_strategy_choice"):
-            s.delete(s.get(OperatorSetting, k))
-    O.reset_cache()
-
-
 # ---------------------------------------------------------------- the advisor's candle-size preview
 def _facts(**kw):
     base = dict(switch_multi=False, risk_pct_max=2.0, max_notional_multiplier=3.0, futures_max_leverage=None, live_total_risk_cap_pct=3.0, donchian_risk_pct=0.5, rsi_risk_pct=0.5, rsi_live=False,

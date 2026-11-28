@@ -50,7 +50,6 @@ def _paper(st, extra="rsi_mr_v1,donchian_breakout_v1", selection="manual", email
     with session_scope() as s:
         a = s.get(TradingAccount, aid)
         a.bot_started_at = None  # PAPER
-        a.extra_strategies = extra
         a.pair_selection_mode = selection
     return aid
 
@@ -230,7 +229,6 @@ def _live_auto(st, extra=None):
     with session_scope() as s:
         a = s.get(TradingAccount, aid)
         a.pair_selection_mode = "auto"
-        a.extra_strategies = extra
     return aid
 
 

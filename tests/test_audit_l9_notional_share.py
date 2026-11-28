@@ -30,7 +30,6 @@ def acct(st):
     with session_scope() as s:
         a = s.get(TradingAccount, aid)
         a.bot_started_at = None
-        a.extra_strategies = "donchian_breakout_v1"
         a.risk_pct = 2.0
     return aid
 

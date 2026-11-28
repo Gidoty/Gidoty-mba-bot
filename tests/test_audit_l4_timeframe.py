@@ -56,6 +56,5 @@ def test_a_settings_object_with_an_unsupported_timeframe_still_asks_the_exchange
     with session_scope() as s:
         a = s.get(TradingAccount, aid)
         a.bot_started_at = None
-        a.extra_strategies = "rsi_mr_v1"
     run_cycle(aid, st)
     assert "1w" not in asked and "1h" in asked

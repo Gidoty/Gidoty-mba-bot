@@ -1,3 +1,5 @@
+> **RETIRED.** Per-account opt-in, customer choice, availability flags and the admin override were removed. The bot enables strategies for every account at once: see `bot_wide_features.md`. The text below is kept as history.
+
 # Strategy availability controls, and the setup advisor's candle-size preview
 
 Status: built, everything OFF or EMA-only by default. **No default changes**: with nothing set, every account trades exactly as before, no customer can choose a strategy, and a new account is created exactly as before. **Depends on the operator-settings and admin-actions PR** (branch `feature/settings-table-admin-actions`): the new settings sit in its table and the admin override uses its step-up and change log. **No migration.**
