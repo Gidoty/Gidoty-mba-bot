@@ -32,7 +32,7 @@ FLAT_OHLCV = [[i, 100.0, 100.5, 99.5, 100.0, 1.0] for i in range(200)]
 def _role(client_id: str | None) -> str | None:
     if not client_id or not client_id.startswith("mba") or len(client_id) < 28:
         return None
-    return {"e": "entry", "s": "stop", "x": "exit"}.get(client_id[27])
+    return {"e": "entry", "s": "stop", "x": "exit", "t": "tp"}.get(client_id[27])
 
 
 class FakeBinance:
@@ -137,6 +137,7 @@ class FakeBinance:
         self.faults: list[dict] = []
         self.on_cancel = None  # callable(fake, client_id) run right before a cancel is processed
         self.partial_entry_fill: float | None = None  # fraction of the NEXT market entry that fills
+        self.partial_exit_fill: float | None = None  # fraction of the NEXT reduceOnly market order that fills (the rest is cancelled, like an IOC remainder)
         self.closed = False
         self._last_ts = 0
 
@@ -447,6 +448,8 @@ class FakeBinance:
         fraction = 1.0
         if not reduce_only and self.partial_entry_fill is not None:
             fraction, self.partial_entry_fill = self.partial_entry_fill, None
+        if reduce_only and self.partial_exit_fill is not None:
+            fraction, self.partial_exit_fill = self.partial_exit_fill, None
         filled = qty * fraction
         signed = filled if side == "buy" else -filled
         new_pos = pos + signed

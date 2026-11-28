@@ -42,7 +42,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from . import kill_switch, pnl_labels, protection_guard
+from . import kill_switch, pnl_labels, protection_guard, take_profit
 from . import venue as venue_mod
 from .config import Settings
 from .multi_trade import EMA_STRATEGY_ID
@@ -131,6 +131,13 @@ def client_id(trade: Trade, role: str, attempt: int = 0) -> str:
     if role == "exit":
         return f"{base}x{attempt}"
     raise ValueError(role)
+
+
+def tp_client_id(trade: Trade, level: int, attempt: int = 0) -> str:
+    """Deterministic client order id of a take-profit level's partial close (docs/safety/take_profit_management.md): `mba<24 hex>t<level><attempt>`, a pure function of (trade, level, attempt), 30 characters."""
+    if not (1 <= level <= 9 and 0 <= attempt <= 9):
+        raise ValueError("level and attempt must each be one digit")
+    return f"{CLIENT_ID_PREFIX}{trade.id.replace('-', '')[:24]}t{level}{attempt}"
 
 
 def _aware(dt: datetime | None) -> datetime | None:
@@ -826,6 +833,10 @@ async def _finalize(ctx: LiveContext, trade: Trade, *, reason: str, fallback_pri
             protection_status=protection, attention_reason=None, exit_fee_quote=exit_fee_quote, **extra,
         ),
     )
+    if moved:
+        from . import take_profit_run  # local import: take_profit_run uses this module
+
+        take_profit_run.close_rows(ctx.session, trade, ctx.settings)  # level rows still open become `skipped`; never raises
     return moved
 
 
@@ -969,6 +980,32 @@ async def execute_exit(
         )
 
 
+async def tp_send_partial(ctx: LiveContext, trade: Trade, *, level: int, attempt: int, qty: float) -> tuple[str, "venue_mod.OrderInfo | None", str]:
+    """The ONE exchange call of the take-profit layer that closes part of a position (docs/safety/take_profit_management.md): a reduceOnly MARKET order of `qty` with the deterministic id of (trade, level, attempt).
+    Returns (outcome, order, detail): 'filled' (terminal with a fill), 'open' (not terminal yet), 'rejected' (Binance clearly refused, or the order ended with no fill: nothing was done) or 'unknown' (the outcome is not
+    known: nothing is retried until the order and the position have been read back). It first looks the order up by its id, so a second call for the same (trade, level, attempt) never sends a second order.
+    Second gate: refuses (RuntimeError, nothing sent) unless the mode allows this kind of trade to execute and the trade is a Futures trade that is not paper. The first gate is in take_profit_run."""
+    kind = take_profit.kind_of(is_paper=bool(trade.is_paper), is_demo=bool(ctx.is_demo or trade.is_demo))
+    if trade.is_paper or ctx.venue.market_type != "futures" or take_profit.mode_for(ctx.settings.take_profit_mode, ctx.settings.take_profit_live_enabled, kind) != take_profit.DO_EXECUTE:
+        raise RuntimeError("a take-profit order is not allowed in this mode for this trade")
+    venue = ctx.venue
+    cid = tp_client_id(trade, level, attempt)
+    try:
+        order = await venue.find_order(cid)
+        if order is None:
+            order = await venue.place_exit(trade.side, qty, cid)
+        if not order.is_terminal:
+            order = await venue.await_final(cid, attempts=ctx.settings.entry_resolve_attempts, delay=ctx.settings.entry_resolve_delay_seconds) or order
+    except Exception as exc:  # noqa: BLE001
+        detail = venue_mod.describe_failure(exc, "take-profit order")
+        return ("rejected" if is_definitive_rejection(exc) else "unknown"), None, detail
+    if not order.is_terminal:
+        return "open", order, ""
+    if order.filled <= 0:
+        return "rejected", order, "the order ended with no fill"
+    return "filled", order, ""
+
+
 async def _record_exit(
     ctx: LiveContext,
     trade: Trade,
@@ -997,6 +1034,7 @@ async def _record_exit(
             "rsi_exit": "RSI back to 50",
             "time_stop": "time stop",
             "profit_lock": "profit lock",
+            "take_profit": "take profit",
         }.get(reason, "closed")
         await _notify(
             ctx,
@@ -1042,13 +1080,15 @@ def _note_move_failure(trade_id: str, now: datetime) -> int:
     return count
 
 
-async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_price: float, reason: str = "trailing_stop") -> str:
+async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_price: float, reason: str = "trailing_stop", allow_same_level: bool = False) -> str:
     """Move a live trade's protective stop to `new_stop` (docs/safety/live_donchian.md). It only ever moves in the FAVOURABLE direction (up for a long, down for a short) and stays on the losing side
     of the current price. The position is never without a stop: the NEW stop is placed first and read back resting, only then does the trade record it, and only then is the OLD one cancelled. If
     placing or verifying the new stop fails, the old stop is untouched, the trade stays open and protected, and the customer is told once. Returns 'moved', 'kept' (a move was tried and failed),
     'skipped' (nothing to do or not allowed) or 'busy' (another worker changed the trade). Never gated by the kill switch (it reduces risk) and never places an entry.
     A move that failed is not tried again at once for that trade (5 minutes after the first failure, 15 after the second, 30 from the third on: MOVE_RETRY_BACKOFF_SCHEDULE); the journal line counts the consecutive failures and carries the sanitized error (class, Binance code, message), and the
-    customer is told at most once per 6 hours. `reason` only words that message ("profit_lock" or the default trailing stop)."""
+    customer is told at most once per 6 hours. `reason` only words that message ("profit_lock", "take_profit" or the default trailing stop).
+    `allow_same_level` (the take-profit layer only): the stop may equal the one that rests, to REPLACE it by a new one at the same level (a `reduceOnly` stop sized for a bigger position becomes a `closePosition` stop,
+    which Binance sizes to what is left); a stop that is worse than the resting one is still refused."""
     venue, session = ctx.venue, ctx.session
     if trade.status != TRADE_OPEN or trade.protection_status != PROTECTION_PROTECTED or not trade.protection_attempt:
         return "skipped"
@@ -1057,7 +1097,10 @@ async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_
     except Exception:  # noqa: BLE001
         return "skipped"
     long_side = trade.side == "long"
-    if not (stop > trade.stop_loss_price if long_side else stop < trade.stop_loss_price):
+    if allow_same_level:
+        if not (stop >= trade.stop_loss_price if long_side else stop <= trade.stop_loss_price):
+            return "skipped"  # never loosened
+    elif not (stop > trade.stop_loss_price if long_side else stop < trade.stop_loss_price):
         return "skipped"  # never loosened, never the same level
     if not (stop < current_price if long_side else stop > current_price):
         return "skipped"  # it must stay on the losing side of the price, or it would trigger at once
@@ -1075,6 +1118,11 @@ async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_
         alert_text = (
             f"[{_mode_tag(ctx)}] Could not move the stop on {_pair(ctx, trade)} to the profit-lock level {stop:.4f}. Your existing stop-loss at {trade.stop_loss_price:.4f} is still in place. "
             f"Until the move works, the profit lock is being run by the bot and not by a resting stop: if the price falls to {stop:.4f} the bot closes the trade at the market, but no stop rests at Binance at that level. The bot tries again in a few minutes, and less often if it keeps failing (at most every 30 minutes)."
+        )
+    elif reason == "take_profit":
+        alert_text = (
+            f"[{_mode_tag(ctx)}] Could not move the stop on {_pair(ctx, trade)} to {stop:.4f} after a take-profit step. Your existing stop-loss at {trade.stop_loss_price:.4f} is still in place and protects the position. "
+            f"The bot tries again in a few minutes, and less often if it keeps failing (at most every 30 minutes); no further partial close is sent while the stop cannot be made to fit the remaining position."
         )
     else:
         alert_text = (

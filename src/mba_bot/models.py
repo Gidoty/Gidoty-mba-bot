@@ -910,3 +910,52 @@ class CustomerEmailState(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     # Set by a successful password reset: a session token issued before this moment is refused (api/deps.py). NULL = no reset yet, nothing refused. A column of this NEW table, so no migration.
     sessions_valid_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# Take-profit layer: one row per trade and level (docs/safety/take_profit_management.md, Part 2). Written before any order is sent; a level is never ordered twice.
+TP_PENDING, TP_SENT, TP_FILLED, TP_FAILED, TP_SKIPPED, TP_MERGED = "pending", "sent", "filled", "failed", "skipped", "merged"
+TP_TERMINAL = (TP_FILLED, TP_FAILED, TP_SKIPPED, TP_MERGED)
+
+
+class TradeTpLevel(Base):
+    __tablename__ = "trade_tp_levels"
+    __table_args__ = (UniqueConstraint("trade_id", "level", name="uq_trade_tp_level"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    trade_id: Mapped[str] = mapped_column(ForeignKey("trades.id"), nullable=False, index=True)
+    level: Mapped[int] = mapped_column(Integer, nullable=False)
+    target_kind: Mapped[str] = mapped_column(String(4), nullable=False)  # "r" | "pct"
+    target_value: Mapped[float] = mapped_column(Float, nullable=False)
+    target_price: Mapped[float] = mapped_column(Float, nullable=False)
+    close_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    stop_action: Mapped[str] = mapped_column(String(16), nullable=False)
+    planned_qty: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    state: Mapped[str] = mapped_column(String(10), nullable=False, default=TP_PENDING)
+    reason: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    client_order_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    order_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    filled_qty: Mapped[float | None] = mapped_column(Float, nullable=True)
+    avg_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    fee_quote: Mapped[float | None] = mapped_column(Float, nullable=True)
+    fee_asset: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    funding_alloc: Mapped[float | None] = mapped_column(Float, nullable=True)
+    gross_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    late: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    stop_state: Mapped[str] = mapped_column(String(12), nullable=False, default="pending")  # none_needed | pending | done | failed
+    stop_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    funding_mark: Mapped[float | None] = mapped_column(Float, nullable=True)  # the trade's funding total (signed) at the moment this level closed: the next allocation starts from it
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+
+
+class TakeProfitSetting(Base):
+    """The take-profit levels chosen for one account (docs/safety/take_profit_management.md): JSON text validated by take_profit.validate_config. No row = the global default preset. Its own table, so the
+    existing trades and accounts tables are not changed: the layer is inert, and the code safe to deploy, before the migration is run."""
+
+    __tablename__ = "take_profit_settings"
+
+    account_id: Mapped[str] = mapped_column(ForeignKey("trading_accounts.id"), primary_key=True)
+    config: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)

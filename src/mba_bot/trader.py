@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session, object_session
 
-from . import fee_tier, profit_lock, profit_protect, opportunity, account_loss, daily_limit as daily_limit_module, demo as demo_module, donchian_trail, live_multi, reporting, small_capital, donchian, exchange, foreign_orders, kill_switch, leverage as leverage_module, risk_limits as risk_limits_module, lifecycle, multi_trade, pair_catalog, rsi_mr, pnl_labels, protection_guard, strategy_guard_rules, strategy_guards, telemetry
+from . import take_profit_run, fee_tier, profit_lock, profit_protect, opportunity, account_loss, daily_limit as daily_limit_module, demo as demo_module, donchian_trail, live_multi, reporting, small_capital, donchian, exchange, foreign_orders, kill_switch, leverage as leverage_module, risk_limits as risk_limits_module, lifecycle, multi_trade, pair_catalog, rsi_mr, pnl_labels, protection_guard, strategy_guard_rules, strategy_guards, telemetry
 from . import risk as risk_module
 from .billing.entitlement import is_entitled
 from .config import Settings, auto_pairs, manual_pairs
@@ -237,6 +237,8 @@ async def process_account(session: Session, account: TradingAccount, settings: S
                 await _live_rsi_exit(ctx, open_trade, client, settings, now_ms=now_ms, current_price=candles[-1].close)
             if don_trade and open_trade.status == TRADE_OPEN:
                 await _live_donchian_manage(ctx, open_trade, client, settings, now_ms=now_ms, current_price=candles[-1].close)
+            if open_trade.status == TRADE_OPEN:
+                await _live_take_profit(ctx, open_trade, settings, candles=candles, price=candles[-1].close, now_ms=now_ms)  # the take-profit layer (off by default)
             await _maybe_send_daily_summary(session, account, notifier, now=now, settings=settings)
             return
 
@@ -376,10 +378,13 @@ async def process_account(session: Session, account: TradingAccount, settings: S
             # Only a PAPER trade reaches here: live trades returned above.
             _track_peak(session, open_trade, candles, current_price, now_ms=now_ms)  # the best price since entry (observation only)
             _paper_profit_lock(open_trade, rsi_mr.closed_only(candles, now_ms, rsi_mr.timeframe_ms(rsi_mr.normalize_timeframe(settings.timeframe)[0])), current_price, settings, account)
-            await _maybe_exit(
-                session, account, client, open_trade, signal, current_price, notifier, is_paper=effective_is_paper, now=now,
-                settings=settings,
-            )
+            if settings.take_profit_mode != "off":
+                await take_profit_run.manage_paper(session, account, open_trade, settings, notifier, price=current_price, atr=take_profit_run.atr_of(candles, settings.atr_period), now=now)  # the take-profit layer (off by default)
+            if open_trade.status == TRADE_OPEN:
+                await _maybe_exit(
+                    session, account, client, open_trade, signal, current_price, notifier, is_paper=effective_is_paper, now=now,
+                    settings=settings,
+                )
 
         await _maybe_send_daily_summary(session, account, notifier, now=now, settings=settings)
     except exchange.WithdrawalPermissionDetected as exc:
@@ -1721,11 +1726,23 @@ async def _process_multi(session, account, client, open_trades: list[Trade], set
         if multi_trade.strategy_of(t) == donchian.STRATEGY_ID:
             _track_peak(session, t, await don_closed_for(pair), None, now_ms=now_ms)
             _paper_profit_lock(t, await don_closed_for(pair), None, settings, account)
+            if settings.take_profit_mode != "off":
+                _dc = await don_closed_for(pair)
+                if _dc:
+                    await take_profit_run.manage_paper(session, account, t, settings, notifier, price=_dc[-1].close, atr=take_profit_run.atr_of(_dc, don_p.atr_period), now=now)
+                if t.status != TRADE_OPEN:
+                    continue
             await _manage_donchian_trade(session, account, t, await don_closed_for(pair), settings, notifier, p=don_p, tf_ms=don_tf_ms, now=now)
             continue
         if multi_trade.strategy_of(t) == rsi_mr.STRATEGY_ID:
             _track_peak(session, t, await rsi_closed_for(pair), None, now_ms=now_ms)
             _paper_profit_lock(t, await rsi_closed_for(pair), None, settings, account)
+            if settings.take_profit_mode != "off":
+                _rc = await rsi_closed_for(pair)
+                if _rc:
+                    await take_profit_run.manage_paper(session, account, t, settings, notifier, price=_rc[-1].close, atr=take_profit_run.atr_of(_rc, rsi_p.atr_period), now=now)
+                if t.status != TRADE_OPEN:
+                    continue
             await _manage_rsi_trade(session, account, t, await rsi_closed_for(pair), settings, notifier, p=rsi_p, tf_ms=rsi_tf_ms, now=now)
             continue
         candles = await candles_for(pair)
@@ -1735,6 +1752,10 @@ async def _process_multi(session, account, client, open_trades: list[Trade], set
             continue
         _track_peak(session, t, candles, candles[-1].close, now_ms=int(now.timestamp() * 1000))
         _paper_profit_lock(t, rsi_mr.closed_only(candles, now_ms, rsi_mr.timeframe_ms(rsi_mr.normalize_timeframe(settings.timeframe)[0])), candles[-1].close, settings, account)
+        if settings.take_profit_mode != "off":
+            await take_profit_run.manage_paper(session, account, t, settings, notifier, price=candles[-1].close, atr=take_profit_run.atr_of(candles, settings.atr_period), now=now)
+            if t.status != TRADE_OPEN:
+                continue
         await _maybe_exit(session, account, client, t, signal_for(candles), candles[-1].close, notifier, is_paper=True, now=now,
                           settings=settings, multi_label=True)
 
@@ -1860,12 +1881,13 @@ async def _manage_donchian_trade(session, account, trade: Trade, closed: list, s
         return
     pnl = (ex.price - trade.entry_price) * trade.quantity if trade.side == "long" else (trade.entry_price - ex.price) * trade.quantity
     trade.exit_price = ex.price
-    trade.pnl = pnl
+    trade.pnl = pnl + take_profit_run.paper_partial_total(session, trade, settings)  # plus what the take-profit layer's partial closes already realised (0.0 with the layer off)
     trade.status = "closed"
     trade.closed_at = now
     trade.close_reason = ex.reason
     account.paper_balance += pnl
     session.commit()  # durable before the (network) notification
+    take_profit_run.close_rows(session, trade, settings)
     pair = trade.pair or account.pair
     await notifier.send(
         account.notification_target,
@@ -2014,12 +2036,13 @@ async def _manage_rsi_trade(session, account, trade: Trade, closed: list, settin
         return
     pnl = (ex.price - trade.entry_price) * trade.quantity if trade.side == "long" else (trade.entry_price - ex.price) * trade.quantity
     trade.exit_price = ex.price
-    trade.pnl = pnl
+    trade.pnl = pnl + take_profit_run.paper_partial_total(session, trade, settings)  # plus what the take-profit layer's partial closes already realised (0.0 with the layer off)
     trade.status = "closed"
     trade.closed_at = now
     trade.close_reason = ex.reason
     account.paper_balance += pnl
     session.commit()  # durable before the (network) notification
+    take_profit_run.close_rows(session, trade, settings)
     pair = trade.pair or account.pair
     await notifier.send(
         account.notification_target,
@@ -2117,6 +2140,8 @@ async def _process_live_multi(session, account, client, live_trades: list[Trade]
             await lifecycle.monitor_trade(ctx, t, crossover_exit=opposite, current_price=price)
             if t.status == TRADE_OPEN:
                 await _live_ema_lock(ctx, t, settings, candles=candles, price=price, now_ms=now_ms)
+        if t.status == TRADE_OPEN:
+            await _live_take_profit(ctx, t, settings, candles=candles, price=price, now_ms=now_ms)  # the take-profit layer (off by default)
     account.last_error = None
     account.last_error_at = None
 
@@ -2168,9 +2193,24 @@ async def _process_multi_live(session, account, client, live_trades: list[Trade]
         signal = _ema_generate(_ema_signal_candles(candles, settings, int(now.timestamp() * 1000)), settings)
         opposite = (t.side == "long" and signal.signal == SignalType.BEARISH_CROSSOVER) or (t.side == "short" and signal.signal == SignalType.BULLISH_CROSSOVER)
         await lifecycle.monitor_trade(ctx, t, crossover_exit=opposite, current_price=candles[-1].close)
+        if t.status == TRADE_OPEN:
+            await _live_take_profit(ctx, t, settings, candles=candles, price=candles[-1].close, now_ms=int(now.timestamp() * 1000))  # the take-profit layer (off by default)
     account.last_error = None
     account.last_error_at = None
     await _maybe_send_daily_summary(session, account, notifier, now=now, settings=settings)
+
+
+async def _live_take_profit(ctx, trade: Trade, settings: Settings, *, candles: list, price: float, now_ms: int) -> None:
+    """The take-profit layer for one healthy LIVE or DEMO trade of any strategy (docs/safety/take_profit_management.md). With TAKE_PROFIT_MODE=off (the default) this returns before reading anything. Whatever the mode
+    is, the layer acts only as take_profit.mode_for allows for the kind of the trade; it never raises into the cycle."""
+    if settings.take_profit_mode == "off":
+        return
+    atr = take_profit_run.atr_of(candles, settings.atr_period)
+
+    async def buffer() -> float:
+        return await _live_cost_buffer(ctx, trade, settings)
+
+    await take_profit_run.manage_live(ctx, trade, price=price, atr=atr, now_ms=now_ms, cost_buffer=buffer)
 
 
 _LOCK_MOVES: dict[str, int] = {}  # trade id -> time (ms) of the last stop move by the lock, in memory: only used to space moves out in the every-round mode (one extra move is possible after a restart)
@@ -2341,13 +2381,14 @@ async def _maybe_exit(session, account, client, open_trade: Trade, signal, curre
         pnl = (open_trade.entry_price - exit_price) * open_trade.quantity
 
     open_trade.exit_price = exit_price
-    open_trade.pnl = pnl
+    open_trade.pnl = pnl + take_profit_run.paper_partial_total(session, open_trade, settings)  # plus the take-profit layer's partial closes (0.0 with the layer off)
     open_trade.status = "closed"
     open_trade.closed_at = now
     open_trade.close_reason = "stop_loss" if hit_stop else "crossover_exit"
 
     account.paper_balance += pnl
     session.commit()  # durable before the (network) notification; also makes it visible to the daily summary
+    take_profit_run.close_rows(session, open_trade, settings) if settings is not None else None
 
     mode_label = "PAPER"
     await notifier.send(
