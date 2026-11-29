@@ -193,6 +193,10 @@ def test_retention_deletes_only_old_ledger_rows(db, monkeypatch):
     _rig(monkeypatch, DON)
     run_cycle(aid, st)
     with session_scope() as s:
+        assert s.query(DecisionLog).filter(DecisionLog.stage == opportunity.STAGE, DecisionLog.ts < now - timedelta(days=30)).count() == 1  # a trading cycle never prunes (docs/safety/lock_watch.md)
+    assert opportunity.prune_due(st, now) == 1  # the scheduler does it between rounds, once per day
+    assert opportunity.prune_due(st, now) == 0
+    with session_scope() as s:
         assert s.query(DecisionLog).filter(DecisionLog.stage == "entry").count() == 1  # the old ENTRY row is never pruned
         assert s.query(DecisionLog).filter(DecisionLog.stage == opportunity.STAGE, DecisionLog.ts < now - timedelta(days=30)).count() == 0
         assert s.query(DecisionLog).filter(DecisionLog.stage == opportunity.STAGE, DecisionLog.candle_ts == 2).count() == 1
@@ -355,3 +359,15 @@ def test_summary_lines_are_text_only_and_empty_when_there_is_nothing(db, monkeyp
         lines = opportunity.summary_lines(s, aid, datetime.now(U))
     assert lines and lines[0].startswith("Entry checks, last 24 hours")
     assert all("@" not in l and "key" not in l.lower() for l in lines)
+
+
+def test_the_prune_runs_in_short_batches_of_its_own_and_does_nothing_when_the_ledger_is_off(db):
+    st = _settings(opportunity_ledger_keep_days=30)
+    aid = _paper(st)
+    old = datetime.now(U) - timedelta(days=90)
+    with session_scope() as s:
+        for i in range(1300):
+            s.add(DecisionLog(ts=old, account_id=aid, mode="paper", market_type="spot", pair="BTC/USDT", strategy_id="ema_cross_atr_v1", stage=opportunity.STAGE, outcome="no_signal", reason_code="ema_no_cross", candle_ts=i))
+    assert opportunity.prune_due(_settings(opportunity_ledger=False)) == 0 and len(_ledger()) == 1300
+    assert opportunity.prune_due(st) == 1300 and _ledger() == []   # three batches (500, 500, 300), each committed on its own
+    assert opportunity._PRUNE_BATCH_ROWS * opportunity._PRUNE_MAX_BATCHES == 5000  # at most this many rows a day, as before

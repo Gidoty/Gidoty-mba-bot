@@ -89,7 +89,8 @@ _SEEN_MAX = 20000
 _day_count: dict[tuple[str, str], int] = {}
 _capped_logged: set[tuple[str, str]] = set()
 _pruned_day: list[str | None] = [None]
-_PRUNE_BATCH = 5000
+_PRUNE_BATCH_ROWS = 500
+_PRUNE_MAX_BATCHES = 10
 
 
 def reset_for_tests() -> None:
@@ -158,19 +159,34 @@ def _day(now: datetime) -> str:
     return now.astimezone(timezone.utc).strftime("%Y-%m-%d")
 
 
-def _prune(session, settings, now: datetime) -> None:
-    """Retention: once per UTC day per process, delete up to _PRUNE_BATCH ledger rows older than the keep days (ledger rows only)."""
-    day = _day(now)
-    if _pruned_day[0] == day:
-        return
-    _pruned_day[0] = day
+def prune_due(settings, now: datetime | None = None) -> int:
+    """Retention for the ledger, once per UTC day per process: delete ledger rows older than the keep days, in short batches of _PRUNE_BATCH_ROWS (up to _PRUNE_MAX_BATCHES per day), each batch its own
+    write transaction on its OWN session, committed at once. Returns the number of rows deleted. SYNCHRONOUS and called only from the scheduler between rounds, before any account cycle starts: it is never
+    called from a trading cycle and never holds the database across an exchange call or any other await (docs/safety/lock_watch.md, "the first round after a restart"). It used to run through the first
+    account's own session, so that account's write transaction stayed open for the rest of its cycle and every other cycle's write waited on it. Observation only: it never raises."""
+    deleted = 0
     try:
+        if not enabled(settings):
+            return 0
+        now = now or datetime.now(timezone.utc)
+        now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+        day = _day(now)
+        if _pruned_day[0] == day:
+            return 0
+        _pruned_day[0] = day
+        from .db import session_scope
+
         cutoff = now.astimezone(timezone.utc) - timedelta(days=int(getattr(settings, "opportunity_ledger_keep_days", 30)))
-        with session.no_autoflush:
-            old = select(DecisionLog.id).where(DecisionLog.stage == STAGE, DecisionLog.ts < cutoff).limit(_PRUNE_BATCH)
-            session.execute(delete(DecisionLog).where(DecisionLog.id.in_(old)))
+        for _ in range(_PRUNE_MAX_BATCHES):
+            with session_scope(autoflush=False) as session:
+                old = select(DecisionLog.id).where(DecisionLog.stage == STAGE, DecisionLog.ts < cutoff).limit(_PRUNE_BATCH_ROWS)
+                n = session.execute(delete(DecisionLog).where(DecisionLog.id.in_(old))).rowcount or 0
+            deleted += n
+            if n < _PRUNE_BATCH_ROWS:
+                break
     except Exception:  # noqa: BLE001
         logger.debug("opportunity ledger: retention pass failed; ignored")
+    return deleted
 
 
 def _write(session, settings, account, *, strategy_id, pair, candle_ts, outcome, reason, signal=None, price=None, detail=None, is_paper, now) -> None:
@@ -187,7 +203,6 @@ def _write(session, settings, account, *, strategy_id, pair, candle_ts, outcome,
                 _capped_logged.add((account.id, day))
                 logger.warning("opportunity ledger: the daily cap of %s rows is reached for account %s; no more rows today", settings.opportunity_ledger_daily_cap, account.id)
             return
-        _prune(session, settings, now)
         if len(_seen) >= _SEEN_MAX:
             for old in list(_seen)[: _SEEN_MAX // 2]:
                 _seen.pop(old, None)

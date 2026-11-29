@@ -6,7 +6,7 @@ Status: on a branch (stacked on the demo runner PR), not merged, not deployed. S
 Identical to today: `rsi_mr_v1` is paper only, a live account never runs the RSI code (a test poisons it).
 
 ## Switch ON, what changes
-An account that is **opted in** to `rsi_mr_v1` (the owner-set `extra_strategies` column, as for paper) and is LIVE (or DEMO), with `RSI_MR_ENABLED=true`, `NEW_STRATEGY_GUARDS_MODE=enforce` and `FEE_GUARD_MARGIN` above 0, may take an RSI entry:
+Any account that is LIVE (or DEMO), when the bot has enabled RSI (`rsi` in `ENABLED_STRATEGIES`, the same for every account), with `RSI_MR_ENABLED=true`, `NEW_STRATEGY_GUARDS_MODE=enforce` and `FEE_GUARD_MARGIN` above 0, may take an RSI entry:
 * Signal from CLOSED candles only on `RSI_MR_TIMEFRAME` (rules in `rsi_mr_v1.md`), the account's own pair, long on Spot, long or short on Futures; the signal candle must be the latest closed one and have closed within `NEW_STRATEGY_ENTRY_WINDOW_MINUTES`.
 * **One live slot, EMA first:** RSI is tried only if EMA took no entry this cycle and no trade is open. (The priority across all strategies, Donchian, EMA, RSI, is in the multi-position PR.)
 * The entry goes through the same `_maybe_enter` and `lifecycle.open_live_trade` as an EMA entry: kill switch (early and before the order), daily dollar limit and 50% total stop, strategy guards in enforce and the fee guard, the pre-entry protection check, leverage cap and size_cap, risk per trade (the smaller of the account's and `RSI_MR_RISK_PCT`, default 0.5), stop 1.5 ATR, the protective stop placed and verified right after the fill, emergency exit if it cannot be.
@@ -22,4 +22,4 @@ Remove `LIVE_RSI_MR` and restart (restart gate first). An RSI trade that is open
 * Live fills, slippage and fees against the strategy's 1.0 ATR target (it is small relative to costs; the fee guard exists for this).
 
 ## Auto Select
-An Auto Select account opted in to this strategy now has it evaluated every round on every candidate pair, whether or not EMA found a signal: see `docs/safety/auto_select_strategies.md`.
+An Auto Select account, when the bot has enabled this strategy, now has it evaluated every round on every candidate pair, whether or not EMA found a signal: see `docs/safety/auto_select_strategies.md`.

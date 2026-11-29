@@ -29,7 +29,7 @@ import logging
 import time
 from datetime import datetime, timezone
 
-from . import exchange, lock_watch
+from . import exchange, lock_watch, opportunity
 from .config import Settings
 from .db import list_active_accounts, list_live_unsettled_trades, list_open_stop_limit_trades, session_scope
 from .models import PROTECTION_PROTECTED, TRADE_OPEN, TradingAccount
@@ -193,6 +193,7 @@ async def run_once(settings: Settings) -> None:
     exchange.begin_round()  # a failed Binance bracket read is journalled once per pair and cause per round (exchange.warn_tiers)
     with session_scope() as session:
         account_ids = [a.id for a in list_active_accounts(session)]
+    opportunity.prune_due(settings)  # the ledger's daily retention delete: its own short transactions, here, before any cycle starts (never on a trading session)
 
     if not account_ids:
         logger.info("no active accounts to process")

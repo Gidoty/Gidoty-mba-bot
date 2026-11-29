@@ -39,7 +39,7 @@ A paper entry is taken only if the signal candle is the latest closed candle and
 | `DONCHIAN_ENABLED` | false | Off: the strategy-aware path is never reached for it, nothing changes. A test makes every Donchian function raise with the switch off. |
 | `DONCHIAN_PAPER_ONLY` | true | Informational. donchian_breakout_v1 is paper only IN CODE: a live account never runs it, whatever this or any setting says (test, both values). |
 | `NEW_STRATEGY_GUARDS_MODE` | off | donchian_breakout_v1 does NOT trade unless this is `enforce` (fail closed: `donchian_guards_off` when off, `donchian_guards_not_enforced` in observe, which blocks nothing; logged once a day). `STRATEGY_GUARDS_MODE` is the EMA strategy's own mode and does not affect this strategy (audit H2/M1). |
-| `trading_accounts.extra_strategies` | NULL | Per-account opt-in, set by the owner in the database (for example `donchian_breakout_v1`; comma separated for both new strategies). NULL means EMA only: the account keeps Auto Select and the EMA path. No API or screen writes it. A live account ignores it. |
+| `ENABLED_STRATEGIES` | `ema` | The strategies the whole bot may trade, the same for every account: `ema`, `donchian`, `rsi`, comma separated (EMA is always on). `ema` means EMA only: accounts keep Auto Select and the EMA path. The old per-account column `extra_strategies` is retired and ignored (docs/safety/bot_wide_features.md). |
 | `FEE_GUARD_MARGIN` | 0 | It does NOT trade while this is 0 (`donchian_fee_guard_off`). |
 
 ## How the guards of PR #45 apply (not copied; `strategy_guards.evaluate` takes the strategy id)
@@ -59,7 +59,7 @@ that the guards and caps do not refuse opens the trade and the cycle stops: one 
 * Starvation: a Donchian trade has no time stop and can stay open as long as the trend lasts; with one slot it blocks EMA and RSI meanwhile. Breakouts are rarer than RSI crosses, so priority first
   rarely starves the others; the grade and `MAX_OPEN_POSITIONS` of PR #47 set how many trades may be open.
 
-A paper account that the owner opted in (`extra_strategies`) while `DONCHIAN_ENABLED` is on uses this path even with one pair and one slot (and no longer scans Auto Select). A paper account that is not opted in, and every live account, never does.
+With `donchian` in `ENABLED_STRATEGIES` and `DONCHIAN_ENABLED` on, every paper account uses this path, even with one pair and one slot (and no longer scans Auto Select). With Donchian not enabled for the bot, no paper account does.
 
 ## Known limits
 
@@ -74,6 +74,6 @@ A paper account that the owner opted in (`extra_strategies`) while `DONCHIAN_ENA
 ## Owner steps (none done by Claude)
 
 1. Deploy in the safe order described in `multi_trade.md`: `python -m mba_bot.restart_gate`, then stop the service, back up, migrate with `alembic upgrade head`, deploy the code, start the service, with `DONCHIAN_ENABLED` unset: nothing changes. The migrations are the ones of the stack (see `multi_trade.md`).
-2. For ONE paper test account: set its `extra_strategies` to `donchian_breakout_v1` in the database, then `NEW_STRATEGY_GUARDS_MODE=enforce`, `FEE_GUARD_MARGIN` above 0 (for example 1.5), `DONCHIAN_ENABLED=true`; apply it with the same order (`python -m mba_bot.restart_gate`, stop the service, back up, deploy the code, start the service).
+2. Set `ENABLED_STRATEGIES` to include `donchian` (it applies to every account), then `NEW_STRATEGY_GUARDS_MODE=enforce`, `FEE_GUARD_MARGIN` above 0 (for example 1.5), `DONCHIAN_ENABLED=true`; apply it with the same order (`python -m mba_bot.restart_gate`, stop the service, back up, deploy the code, start the service).
 3. Watch the journal for `donchian_breakout_v1` and `strategy_slot_lost_to` lines. These strategies trade only in `enforce` of their own guard mode, so there is no observe stage for them; read the journal and the decision log after the first days.
 4. Rollback: `DONCHIAN_ENABLED=false`. An open Donchian paper trade keeps being managed by its own rules until it exits.
