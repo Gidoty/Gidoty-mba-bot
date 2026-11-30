@@ -74,6 +74,7 @@ class Facts:
     precheck_safety_fraction: float = 0.75
     precheck_cross_factor: float = 0.9
     precheck_max_leverage: float = 125.0
+    default_slots: int = 1  # the bot-wide LIVE_DEFAULT_SLOTS: what an account with an empty slot setting gets (the same for every account)
     strategies_enabled: frozenset = frozenset()  # the new strategies the BOT has enabled (the same for every account)
 
 
@@ -230,7 +231,8 @@ def advise(account, f: Facts, proposed: Proposed | None = None) -> list[dict]:
     refusal = live_multi.slots_refusal(new_slots=p.live_slots, new_selection_mode=p.pair_selection_mode, current_slots=slots_now, current_selection_mode=mode_now, switch_on=f.switch_multi)
     if refusal is not None:
         notes.append(Note("slots_refused", NOT_POSSIBLE, refusal[1], "Change the number of open trades or the pair selection, then save.", "trading"))
-    slots = live_multi.slot_cap(_pick(p.live_slots, slots_now), switch_on=f.switch_multi)
+    configured_slots = _pick(p.live_slots, slots_now)
+    slots = 1 if (configured_slots is None and _pick(p.pair_selection_mode, mode_now) == "auto") else live_multi.slot_cap(configured_slots, switch_on=f.switch_multi, default=f.default_slots)  # = live_multi.slots_for
     if slots > 1 and refusal is None:
         pairs = live_multi.live_pairs(SimpleNamespace(pair=pair, pair_list=getattr(account, "pair_list", None)))
         if len(pairs) < slots:
@@ -245,9 +247,10 @@ def advise(account, f: Facts, proposed: Proposed | None = None) -> list[dict]:
             else:
                 free = live_multi.free_capital(capital, [trade], lev)
                 notes.append(Note("slots_capital", TIP, render("slots_capital", risk_pct=risk_pct, margin=_money(margin), unit=unit, capital=_money(capital), k=1, free=_money(free)), None, "trading"))
+            cap_pct_eff = live_multi.open_risk_cap_pct(f.live_total_risk_cap_pct, risk_pct, slots)  # max(LIVE_TOTAL_RISK_CAP_PCT, risk x slots), as the bot enforces it
             refused = None
             for n in range(2, slots + 1):
-                reason = live_multi.check_additional_entry([trade] * (n - 1), new_risk=size.risk_amount, capital=capital, cap_pct=f.live_total_risk_cap_pct, daily_limit_usd=limit)
+                reason = live_multi.check_additional_entry([trade] * (n - 1), new_risk=size.risk_amount, capital=capital, cap_pct=cap_pct_eff, daily_limit_usd=limit)
                 if reason is not None:
                     refused = (n, reason)
                     break
@@ -255,8 +258,8 @@ def advise(account, f: Facts, proposed: Proposed | None = None) -> list[dict]:
                 n, reason = refused
                 total = size.risk_amount * n
                 if reason == live_multi.R_TOTAL_RISK:
-                    rule = render("open_risk_rule_percent", cap_pct=f.live_total_risk_cap_pct, cap_value=_money(capital * f.live_total_risk_cap_pct / 100), unit=unit)
-                    limit_text = f"{_money(capital * f.live_total_risk_cap_pct / 100)} {unit}"
+                    rule = render("open_risk_rule_percent", cap_pct=cap_pct_eff, cap_value=_money(capital * cap_pct_eff / 100), unit=unit)
+                    limit_text = f"{_money(capital * cap_pct_eff / 100)} {unit}"
                 else:
                     rule = render("open_risk_rule_daily", limit=_money(limit), unit=unit)
                     limit_text = f"{_money(limit)} {unit}"

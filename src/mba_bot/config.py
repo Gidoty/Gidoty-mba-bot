@@ -53,6 +53,15 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _live_default_slots_from_env() -> int:
+    """LIVE_DEFAULT_SLOTS: 1 to 3, default 1. Unset, empty, malformed or out of range is clamped (malformed is 1): a typo never opens more than the owner chose."""
+    try:
+        value = int((os.environ.get("LIVE_DEFAULT_SLOTS") or "1").strip())
+    except ValueError:
+        return 1
+    return min(3, max(1, value))
+
+
 def _lock_r_from_env(name: str) -> float:
     """The +1R profit lock's activation, in R. Unset, empty, malformed, zero, negative or not finite is 0 = OFF, so a typo can never switch the lock on. Clamped to 0.25..50 when on."""
     import math
@@ -451,6 +460,8 @@ class Settings:
     # Live multi-position (docs/safety/live_multi_position.md): False = off (default), a live account holds one trade at a time as before. True: an account may hold up to its own `live_slots` (1 to 3) trades,
     # one per pair, priority Donchian then EMA then RSI, one new entry per cycle, with the open risk capped across the trades (LIVE_TOTAL_RISK_CAP_PCT and the daily dollar limit) and the capital shared.
     live_multi_position: bool = False
+    # How many live trades an account may hold when its own `live_slots` is EMPTY (1 to 3, default 1). One bot-wide number for every account: an account's own setting still wins. Only read when LIVE_MULTI_POSITION is on.
+    live_default_slots: int = 1
     # Reporting (docs/safety/reporting.md): False = off (default), the existing summaries and screens are unchanged. True: GET /api/reports/summary and the Performance report, and a daily Telegram summary that keeps
     # live, demo and practice apart and says "net" only when the real fees of every trade are known.
     reporting_v2: bool = False
@@ -739,6 +750,7 @@ def load_settings() -> Settings:
         live_rsi_mr=_env_bool("LIVE_RSI_MR", False),
         live_donchian=_env_bool("LIVE_DONCHIAN", False),
         live_multi_position=_env_bool("LIVE_MULTI_POSITION", False),
+        live_default_slots=_live_default_slots_from_env(),
         reporting_v2=_env_bool("REPORTING_V2", False),
         setup_advisor=_env_bool("SETUP_ADVISOR", False),
         live_total_risk_cap_pct=min(100.0, max(0.0, _env_float("LIVE_TOTAL_RISK_CAP_PCT", 3.0))),

@@ -1360,7 +1360,7 @@ async def _maybe_enter(session, account, client, signal, current_price, settings
         )
         ctx = lifecycle.LiveContext(
             session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=is_demo,
-            slot_cap=live_multi.slot_cap(account.live_slots, switch_on=settings.live_multi_position),
+            slot_cap=live_multi.slots_for(account, settings),
         )
         try:
             await venue.prepare()
@@ -1458,7 +1458,7 @@ async def _maybe_enter(session, account, client, signal, current_price, settings
         if open_live:
             # The open risk across the trades is capped: every open trade at its CURRENT stop plus this one must stay within LIVE_TOTAL_RISK_CAP_PCT of the trading capital and within the daily dollar limit.
             refused = live_multi.check_additional_entry(
-                open_live, new_risk=quantity * size.stop_distance, capital=account.allocated_capital, cap_pct=settings.live_total_risk_cap_pct,
+                open_live, new_risk=quantity * size.stop_distance, capital=account.allocated_capital, cap_pct=live_multi.account_open_risk_cap_pct(account, settings),
                 daily_limit_usd=account.daily_loss_limit_usd if settings.account_daily_loss_limit else None,
             )
             if refused is not None:
@@ -1586,7 +1586,7 @@ def _use_multi(account: TradingAccount, settings: Settings, is_paper: bool, open
     never ignored)."""
     if len(open_trades) > 1:
         return True
-    if not is_paper and live_multi.slot_cap(account.live_slots, switch_on=settings.live_multi_position) > 1:
+    if not is_paper and live_multi.slots_for(account, settings) > 1:
         return True  # LIVE_MULTI_POSITION and the account has more than one slot
     if open_trades and all(t.is_paper for t in open_trades) and any(multi_trade.strategy_of(t) in multi_trade.NEW_STRATEGY_IDS for t in open_trades):
         # A paper trade that rsi_mr_v1 or donchian_breakout_v1 opened is managed by ITS OWN rules, even if its switch was turned off since and even if the account
@@ -1670,7 +1670,7 @@ def _multi_paper_limits(session, account: TradingAccount, settings: Settings, si
 async def _process_multi(session, account, client, open_trades: list[Trade], settings, notifier, *, is_paper: bool, now, is_demo: bool = False) -> None:
     notifier = _SafeNotifier(notifier, account)  # one failed message must not stop the other trades being managed (audit L8)
     live = [t for t in open_trades if not t.is_paper]
-    if (live or not is_paper) and live_multi.slot_cap(account.live_slots, switch_on=settings.live_multi_position) > 1:
+    if (live or not is_paper) and live_multi.slots_for(account, settings) > 1:
         await _process_live_multi(session, account, client, live, settings, notifier, now=now, is_demo=is_demo)
         return
     if live:
@@ -2148,7 +2148,7 @@ async def _process_live_multi(session, account, client, live_trades: list[Trade]
     account.last_error = None
     account.last_error_at = None
 
-    slots = live_multi.slot_cap(account.live_slots, switch_on=settings.live_multi_position)
+    slots = live_multi.slots_for(account, settings)
     open_now = [t for t in list_open_trades(session, account.id) if not t.is_paper]
     if len(open_now) < slots:
         taken = {t.pair or account.pair for t in open_now}

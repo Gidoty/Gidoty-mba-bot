@@ -229,7 +229,7 @@ def test_the_open_risk_note_matches_the_bots_own_check(slots, risk, cap_pct, dai
     notes = sa.advise(acct, f)
     size, lev, entry, stop = sa._size_model(capital=100.0, risk_pct=risk, f=f, market_type="futures", cap=5, binance_lev=None)
     trade = SimpleNamespace(quantity=size.quantity, entry_price=entry, stop_loss_price=stop, side="long")
-    refused = any(live_multi.check_additional_entry([trade] * (n - 1), new_risk=size.risk_amount, capital=100.0, cap_pct=cap_pct, daily_limit_usd=daily) for n in range(2, slots + 1))
+    refused = any(live_multi.check_additional_entry([trade] * (n - 1), new_risk=size.risk_amount, capital=100.0, cap_pct=live_multi.open_risk_cap_pct(cap_pct, risk, slots), daily_limit_usd=daily) for n in range(2, slots + 1))
     open_note = next(n for n in notes if n["id"] == "open_risk")
     assert (open_note["severity"] == "warning") is refused and open_note["severity"] != "not_possible"
     _seen.add(refused)
