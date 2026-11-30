@@ -453,6 +453,36 @@ class Venue:
         # covered must reach the order quantity within a rounding tolerance of 1 part in 1000 (this is a coverage check, not a fee rate)
         return total if covered > 0 and max_quantity - covered <= max_quantity / 1000 else None
 
+    async def order_fills(self, order_id, *, since_ms: int) -> dict | None:
+        """Read-only. The account's own fills of ONE order (user trades filtered by the order id), as {"qty", "price" (volume weighted), "fee_quote" (None unless every fee is convertible, as in
+        fills_fee_quote), "other" (commissions in an asset the bot does not value, as paid)}, or None when there are none. This is the exchange's own record of what an order really filled at, used when the order
+        response itself carried no average price (Binance can answer a market order with an average of 0 before the fill is reported). Never places or changes anything; the caller catches errors."""
+        if order_id is None:
+            return None
+        trades = await self.client.fetch_my_trades(self.symbol, since_ms, None, {"orderId": order_id})
+        qty = notional = fee_total = 0.0
+        fee_ok = True
+        other: dict[str, float] = {}
+        for t in trades or []:
+            if not isinstance(t, dict) or (t.get("order") is not None and str(t.get("order")) != str(order_id)):
+                continue
+            amount, price = _f(t.get("amount")) or 0.0, _f(t.get("price"))
+            if amount <= 0 or not price or price <= 0:
+                continue
+            qty += amount
+            notional += amount * price
+            fee = t.get("fees") if isinstance(t.get("fees"), list) and t.get("fees") else ([t.get("fee")] if isinstance(t.get("fee"), dict) else [])
+            for asset, cost in fee_other_of(fee, base=self.base, quote=self.quote).items():
+                other[asset] = other.get(asset, 0.0) + cost
+            part = fee_quote_of(fee, base=self.base, quote=self.quote, price=price)
+            if part is None:
+                fee_ok = False
+            else:
+                fee_total += part
+        if qty <= 0:
+            return None
+        return {"qty": qty, "price": notional / qty, "fee_quote": fee_total if fee_ok else None, "other": other}
+
     async def prepare(self, *, managing: bool = False) -> None:
         """Load markets and verify everything a live entry on this symbol
         depends on. Raises UnsupportedSymbol / UnsupportedAccountMode /

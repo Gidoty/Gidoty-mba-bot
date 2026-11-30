@@ -54,3 +54,51 @@ def test_keys_come_only_from_a_hidden_prompt_and_the_client_is_a_demo_client():
     assert "getpass.getpass" in src and "sandbox=True" in src
     assert "os.environ" not in src and "environ[" not in src
     assert "--key" not in src and "--secret" not in src and "open(" not in src
+
+
+STEP = "3c recorded partial: fill price and commission"
+
+
+def test_the_check_reads_the_recorded_partial_fill_price_and_commission():
+    client = futures_client()
+    ok, r = run(client)
+    assert r[STEP].startswith("OK price ") and "commission" in r[STEP]
+
+
+def test_the_check_fails_when_the_partial_has_no_price_or_no_commission():
+    client = futures_client()
+    real_fetch, real_trades = client.fetch_order, client.fetch_my_trades
+
+    async def fetch(id, symbol=None, params=None):
+        out = dict(await real_fetch(id, symbol, params))
+        if "t10" in str(id):
+            out["average"], out["cost"] = 0, None
+        return out
+
+    async def trades(symbol=None, since=None, limit=None, params=None):
+        return [] if (params or {}).get("orderId") is not None else await real_trades(symbol, since, limit, params)
+
+    client.fetch_order, client.fetch_my_trades = fetch, trades
+    ok, r = run(client)
+    assert r[STEP].startswith("FAIL: no fill price")
+
+
+def test_the_check_fails_when_the_read_back_price_is_the_entry_price_but_the_fills_differ():
+    client = futures_client()
+    real_fetch, real_trades = client.fetch_order, client.fetch_my_trades
+
+    async def fetch(id, symbol=None, params=None):
+        out = dict(await real_fetch(id, symbol, params))
+        if "t10" in str(id):
+            out["average"] = (await real_fetch(next(i for i in client.orders if "open" in str(i)), symbol, params))["average"]
+        return out
+
+    async def trades(symbol=None, since=None, limit=None, params=None):
+        out = await real_trades(symbol, since, limit, params)
+        if (params or {}).get("orderId") is not None:
+            out = [dict(x, price=x["price"] + 5) for x in out]
+        return out
+
+    client.fetch_order, client.fetch_my_trades = fetch, trades
+    ok, r = run(client)
+    assert r[STEP].startswith("FAIL") and "equals the entry price" in r[STEP]

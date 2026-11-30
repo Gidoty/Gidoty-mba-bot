@@ -56,17 +56,25 @@ def build(con: sqlite3.Connection, kind: str = "all", since: str | None = None) 
         rows = con.execute("SELECT * FROM trade_tp_levels WHERE trade_id = ? ORDER BY level", (t["id"],)).fetchall()
         filled = 0.0
         gross_sum = 0.0
+        unknown_parts = 0
         for l in rows:
             d = per_level.setdefault(l["level"], {"rows": 0, "filled": 0, "merged": 0, "skipped": 0, "failed": 0, "pending": 0, "sent": 0})
             d["rows"] += 1
             d[l["state"]] = d.get(l["state"], 0) + 1
             if l["state"] == "filled":
                 filled += l["filled_qty"] or 0.0
-                gross_sum += l["gross_pnl"] or 0.0
-            out.append(f"  TP{l['level']}  target {fmt(l['target_price'])} ({l['target_kind']} {l['target_value']:g})  {l['state']:<7} {l['reason'] or '-':<26} planned {fmt(l['planned_qty'], '.6g')}  filled {fmt(l['filled_qty'], '.6g')} at {fmt(l['avg_price'])}  gross {fmt(l['gross_pnl'])}  net {fmt(l['net_pnl'])}  late {bool(l['late'])}  stop {l['stop_action']}:{l['stop_state']} {fmt(l['stop_price'])}")
+                if l["gross_pnl"] is None:
+                    unknown_parts += 1      # never counted as zero
+                else:
+                    gross_sum += l["gross_pnl"]
+            price = "price unknown" if (l["state"] == "filled" and l["avg_price"] is None) else fmt(l["avg_price"])
+            fee = f"  fee {fmt(l['fee_quote'], '.6f')}" if l["fee_quote"] is not None else (f"  fee paid in {l['fee_asset']}" if l["fee_asset"] else "  fee -")
+            out.append(f"  TP{l['level']}  target {fmt(l['target_price'])} ({l['target_kind']} {l['target_value']:g})  {l['state']:<7} {l['reason'] or '-':<26} planned {fmt(l['planned_qty'], '.6g')}  filled {fmt(l['filled_qty'], '.6g')} at {price}  gross {fmt(l['gross_pnl'])}  net {fmt(l['net_pnl'])}{fee}  late {bool(l['late'])}  stop {l['stop_action']}:{l['stop_state']} {fmt(l['stop_price'])}")
         remaining = t["quantity"] if t["is_paper"] else max(t["quantity"] - filled, 0.0)
         out.append(f"  remaining size {fmt(remaining, '.6g')} of original {fmt(t['quantity'] + (filled if t['is_paper'] else 0.0), '.6g')}  trade gross {fmt(t['pnl'])}  exit fee {fmt(t['exit_fee_quote'])}  funding {fmt(t['funding_quote'])}  stop now {fmt(t['stop_loss_price'])}")
-        if t["status"] == "closed" and t["pnl"] is not None:
+        if unknown_parts:
+            out.append(f"  parts check: not possible, {unknown_parts} filled part(s) have no known fill price (the owner was alerted); no zero is added for them")
+        elif t["status"] == "closed" and t["pnl"] is not None:
             out.append(f"  parts check: the parts' gross {gross_sum:.6f}; the trade's own gross {t['pnl']:.6f} (the last part, closed through the exit path, is the remainder: its gross is the difference)")
         out.append("")
     out.append("Per level: rows / filled / merged / skipped / failed / still open")
