@@ -28,7 +28,7 @@ The API key and IPN secret are registered with the log redaction. Rollback: unse
 | waiting, confirming, confirmed, sending | pending (nothing written) | none | no |
 | finished, amount rule passes | paid | YES, one month | only if overpaid by more than 5 percent |
 | finished, amount rule fails | underpaid | none | yes |
-| partially_paid | underpaid | none | yes |
+| partially_paid | applied if the value is within the tolerance of the price (alert once: accepted short), else underpaid | one period when applied | yes |
 | failed | failed | none | yes |
 | expired | expired | none | no |
 | refunded (UNVERIFIED: not in the PDF's status list) | refunded | never revoked | yes |

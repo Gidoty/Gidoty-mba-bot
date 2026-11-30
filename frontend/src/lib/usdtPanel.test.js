@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { EXPIRED_TITLE, POLL_SECONDS, assetBox, clockOffsetMs, panelView, shouldResume } from "./usdtPanel.js";
+import { CHECK_COOLDOWN_SECONDS, EXPIRED_TITLE, POLL_SECONDS, assetBox, checkErrorMessage, checkMessage, clockOffsetMs, panelView, shouldResume } from "./usdtPanel.js";
 
 const NOW = Date.parse("2026-11-27T12:00:00Z");
 const USDT_BSC = { code: "usdtbsc", known: true, asset: "USDT", network: "the BSC network (BEP20)", network_short: "BSC (BEP20)", examples: "BNB, USDT on Tron or USDT on Ethereum", label: "USDT on BSC (BEP20)" };
@@ -45,7 +45,9 @@ test("transfer seen: confirming; confirmed: done", () => {
 test("underpaid says how much is short and shows the reference", () => {
   const v = panelView(status({ stage: "underpaid", short_usd: "2.50" }));
   assert.equal(v.headline, "Underpaid");
-  assert.match(v.detail, /short by USD 2\.50/);
+  assert.match(v.detail, /short by 2\.50 USDT/);
+  assert.match(v.detail, /same payment address/);
+  assert.match(v.detail, /I have sent the payment/);
   assert.equal(v.showReference, true);
   assert.match(panelView(status({ stage: "underpaid" })).detail, /less than the price/);
 });
@@ -72,6 +74,29 @@ test("failed and refunded say so and keep the reference", () => {
   assert.equal(panelView(status({ stage: "refunded" })).showReference, true);
 });
 
+test("the check button shows while waiting, underpaid and after expiry, only when the server can check, and never while confirming or once confirmed", () => {
+  const on = (over) => panelView(status(over, { check_available: true }));
+  assert.equal(panelView(status({}, { check_available: false })).showSent, false);
+  for (const stage of ["waiting", "underpaid", "expired"]) assert.equal(on({ stage }).showSent, true, stage);
+  for (const stage of ["confirming", "confirmed", "failed", "refunded", "wrong_coin"]) assert.equal(on({ stage }).showSent, false, stage);
+});
+
+test("the answers to the check button are shown in plain words", () => {
+  assert.equal(checkMessage({ stage: "underpaid", short_usd: "4.00", text: "x" }), "We received less than the price. You are short by 4.00 USDT.");
+  assert.equal(checkMessage({ stage: "waiting", text: "Waiting for your transfer." }), "Waiting for your transfer.");
+  assert.equal(checkMessage(null), "");
+  assert.equal(CHECK_COOLDOWN_SECONDS, 15);
+  assert.match(checkErrorMessage(429), /wait a few seconds/);
+  assert.match(checkErrorMessage(404), /not available/);
+  assert.match(checkErrorMessage(503, "We could not ask the payment provider just now."), /provider/);
+});
+
+test("the panel calls the check route once, as a POST, and waits after it", () => {
+  const panel = src("../components/UsdtPanel.jsx");
+  assert.ok(panel.includes("SENT_LABEL") && panel.split('api.post("/billing/crypto/check"').length - 1 === 1);
+  assert.equal(panel.split("setCooldownUntil(Date.now() + CHECK_COOLDOWN_SECONDS * 1000)").length - 1, 2, "the button waits after a check and after a 429");
+});
+
 test("no invoice, no panel", () => {
   assert.equal(panelView({ invoice: null }), null);
   assert.equal(panelView(null), null);
@@ -82,7 +107,7 @@ test("the box names the coin and network in one bold line, the exact amount when
   const box = assetBox(inv({ pay_amount: "9.954" }));
   assert.equal(box.heading, "Pay with USDT on the BSC network (BEP20)");
   assert.equal(box.amount, "Amount: 9.954 USDT");
-  assert.equal(box.warning, "Send only USDT on the BSC (BEP20) network. Any other coin or network, for example BNB, USDT on Tron or USDT on Ethereum, is not credited automatically and may be lost.");
+  assert.equal(box.warning, "Send only USDT on the BSC (BEP20) network. Send the exact amount shown on the payment page, or slightly more. An amount below it may not unlock access. Any other coin or network, for example BNB, USDT on Tron or USDT on Ethereum, is not credited automatically and may be lost.");
 });
 
 test("with no exact amount the box shows the price in USD and says where the exact amount is", () => {
@@ -99,6 +124,7 @@ test("the coin and network come from the setting: another configured coin gives 
   const unknown = assetBox(inv({ pay_coin: { code: "xyz", known: false, asset: "XYZ", network: null, network_short: null, examples: null, label: "XYZ" } }));
   assert.equal(unknown.heading, "Pay with XYZ");
   assert.match(unknown.warning, /^Send only XYZ, exactly as the payment page shows\./);
+  assert.match(unknown.warning, /slightly more/);
   assert.equal(assetBox(inv({ pay_coin: null })), null);
 });
 
@@ -131,15 +157,14 @@ test("a panel opens by itself after a reload: unfinished invoices of the last da
   assert.equal(clockOffsetMs("garbage", NOW), 0);
 });
 
-test("the panel has no clock of its own: no countdown, no timer, no end time, no check route", () => {
+test("the panel has no clock of its own: no countdown, no timer, no end time", () => {
   const panel = src("../components/UsdtPanel.jsx");
   const lib = src("./usdtPanel.js");
   const code = (panel + lib).replace(/^\s*\/\/.*$/gm, "").replace(/ \/\/ .*$/gm, ""); // the code without its comments
   assert.ok(!/countdown|Time left|useNow|window_ends_at|window_minutes|remainingSeconds|secondsLeft/i.test(code), "no countdown code");
   assert.ok(!/1200|20 \* 60/.test(panel));
-  assert.ok(!panel.includes("/billing/crypto/check"));
   assert.equal(panel.split('api.get("/billing/crypto/status")').length - 1, 2, "the poll and the resume check read our own status route");
-  assert.ok(!/api\.[a-z]+\(\s*["'](?!\/billing\/crypto\/status)/.test(panel), "only our own status route is read");
+  assert.ok(!/api\.get\(\s*["'](?!\/billing\/crypto\/status)/.test(panel), "only our own status route is read");
   assert.equal(panel.split("setInterval(").length - 1, 1, "the only timer is the status poll");
 });
 

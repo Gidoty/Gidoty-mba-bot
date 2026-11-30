@@ -1,8 +1,8 @@
 """NOWPayments (USDT on BSC), Stage 2 of designs/03. Runs ONLY while SUBSCRIPTION_BILLING_ENABLED and NOWPAYMENTS_ENABLED are on.
 
 Decisions this module keeps (owner and reviewer, 10 to 12 Nov): USD 10 per month; the owner absorbs NOWPayments' fee (floating rate,
-`is_fee_paid_by_user` false, 7-day invoice window); only a payment with status `finished` and at least the price (1 percent
-tolerance, D8) grants access; `partially_paid` and every other status grant nothing; one invoice per month with a reminder and a manual
+`is_fee_paid_by_user` false, 7-day invoice window); only a payment with status `finished`, or `partially_paid` when its amount is within the tolerance, and at least the price less the tolerance
+(1 percent, D8) grants access; a `partially_paid` payment below the tolerance and every other status grant nothing; one invoice per month with a reminder and a manual
 link; the NOWPayments Subscriptions API is NOT used; the owner is alerted, never an automatic refund or revoke.
 
 How a payment is trusted:
@@ -61,6 +61,7 @@ KNOWN_STATUSES = PENDING_STATUSES | {"finished", "partially_paid", "failed", "ex
 SEEN_PREFIX = "seen:"  # outcome of a payment event written for a not-yet-final status (waiting, confirming, confirmed, sending)
 TRANSFER_OUTCOMES = frozenset({"seen:confirming", "seen:confirmed", "seen:sending", "underpaid", "applied"})  # the payment was SEEN on the network (not merely created)
 SETTLED_STATUSES = ("paid", "refunded")  # an invoice in one of these states is done: a late pending notice for it writes nothing
+SHORT_WITHIN_TOLERANCE = "short_within_tolerance"  # verdict reason: a payment NOWPayments called partially_paid that is below the price by no more than the tolerance, so it was accepted
 WRONG_COIN_OUTCOME = "wrong_coin"  # outcome of the one payment event that marks an invoice as having received a payment in another coin or network
 COIN_INFO = {  # a friendly name for the coin codes we know; any other configured code is shown as the code itself (and the page says so)
     "usdtbsc": {"asset": "USDT", "network": "the BSC network (BEP20)", "network_short": "BSC (BEP20)", "examples": "BNB, USDT on Tron or USDT on Ethereum"},
@@ -74,6 +75,8 @@ subs.ALERTS.update({
     "crypto_refunded": "Billing: NOWPayments reported a crypto payment as refunded. Nothing was revoked; please review it.",
     "crypto_overpaid": "Billing: a crypto payment was more than the price. One period was granted; the rest is for you to review. Nothing is refunded automatically.",
     "crypto_repeated_deposit": "Billing: a repeated or extra deposit to a crypto invoice was reported. Nothing was applied; please review it.",
+    "crypto_accepted_short": "Billing: a crypto payment that NOWPayments marked partially paid was ACCEPTED, one period granted, because the shortfall is within the tolerance.",
+    "crypto_finished_after_short": "Billing: a payment that was accepted while marked partially paid has now been reported finished. No second period was granted; please review it.",
     "crypto_duplicate_payment": "Billing: a second finished payment arrived for an invoice that was already paid. Nothing more was applied; please review it.",
     "crypto_payment_rejected": "Billing: a crypto payment failed a safety check (price, currency, asset or order). No access was granted.",
     "crypto_payment_unreadable": "Billing: NOWPayments' payment record could not be read as expected (a field is missing or odd). No access was granted; check the PR's field list against this payment.",
@@ -251,6 +254,7 @@ class Verdict:
     reason: str = "-"
     usd_value: Decimal | None = None
     overpaid: bool = False
+    short_pct: Decimal | None = None  # set when a payment is accepted although it is below the price (within the tolerance): by how many percent
 
 
 def expected_usd(bp: BillingPayment) -> Decimal:
@@ -277,8 +281,15 @@ def judge(p: Payment, bp: BillingPayment, settings: Settings) -> Verdict:
     if status in PENDING_STATUSES:
         return Verdict("pending", status)
     if status == "partially_paid":
-        usd = p.price_amount * p.actually_paid / p.pay_amount if p.pay_amount and p.pay_amount > 0 and p.actually_paid is not None else None
-        return Verdict("underpaid", "partially_paid", usd)  # the value (when the record has the amounts) lets the customer's page say how much is short
+        # NOWPayments' label is not the rule: the amount rule is, the same one the finished path uses (D8). A short payment inside the tolerance is accepted and says so; below it stays underpaid.
+        if p.pay_amount is None or p.actually_paid is None or p.pay_amount <= 0 or p.actually_paid < 0:
+            return Verdict("underpaid", "partially_paid", None)
+        usd = p.price_amount * p.actually_paid / p.pay_amount  # the invoice's own rate; the value lets the customer's page say how much is short
+        tolerance = Decimal(str(settings.nowpayments_underpay_tolerance_pct)) / Decimal(100)
+        if usd < price * (1 - tolerance):
+            return Verdict("underpaid", "partially_paid", usd)
+        short = (price - usd) / price * 100 if usd < price else None
+        return Verdict("apply", SHORT_WITHIN_TOLERANCE if short is not None else "-", usd, overpaid=usd > price * OVERPAY_ALERT_FACTOR, short_pct=short)
     if status in ("failed", "expired", "refunded"):
         return Verdict(status, status)
     if status != "finished":
@@ -672,6 +683,8 @@ def _anchor(row: Subscription | None, settings: Settings, now: datetime) -> date
 def _apply(db: Session, bp: BillingPayment, p: Payment, v: Verdict, settings: Settings, now: datetime, out: subs.Out, old_sub_code: str | None) -> dict:
     status = p.status or "-"
     key = f"nowpayments:{p.payment_id}:{status}"
+    if status == "partially_paid" and p.actually_paid is not None:
+        key += f":{format(p.actually_paid.normalize(), 'f')}"  # a top-up of the same payment raises actually_paid under the same status: it is a new event, not a replay
     if v.kind == "pending":
         if bp.status not in SETTLED_STATUSES:  # a paid or refunded invoice is not touched; this only lets the customer's page show "transfer seen and confirming". An invoice that was underpaid, expired or failed can still get a NEW payment, which is noted
             subs._begin_write(db)
@@ -707,12 +720,14 @@ def _apply(db: Session, bp: BillingPayment, p: Payment, v: Verdict, settings: Se
             out.append(("crypto_refunded", bp.customer_id))  # recorded and alerted; access is never revoked automatically
         return {"ok": True, "recorded": v.kind}
 
-    # ---- v.kind == "apply": a finished payment of at least the price
+    # ---- v.kind == "apply": a payment of at least the price (finished, or partially_paid within the tolerance)
     if bp.status == "paid":
-        if bp.provider_payment_id == p.payment_id:
+        # The invoice already granted its one period. A further notice (the status moved on to finished, or another payment) is recorded once, alerted once, and never applied. The event key includes the status,
+        # so a replay of the same notice is told apart from a new status of the same payment.
+        if not _record_event(db, key, bp, "already_paid", v.usd_value):
             return {"ok": True, "duplicate": True}
-        out.append(("crypto_duplicate_payment", bp.customer_id))
-        return {"ok": True, "rejected": "already_paid"}
+        out.append(("crypto_finished_after_short" if bp.provider_payment_id == p.payment_id else "crypto_duplicate_payment", bp.customer_id))
+        return {"ok": True, "duplicate": True} if bp.provider_payment_id == p.payment_id else {"ok": True, "rejected": "already_paid"}
     if not _record_event(db, key, bp, "applied", v.usd_value):
         return {"ok": True, "duplicate": True}
     customer = db.get(Customer, bp.customer_id)
@@ -720,6 +735,8 @@ def _apply(db: Session, bp: BillingPayment, p: Payment, v: Verdict, settings: Se
     bp.status, bp.paid_at, bp.provider_payment_id, bp.usd_value = "paid", now, p.payment_id, v.usd_value
     if v.overpaid:
         out.append(("crypto_overpaid", bp.customer_id))
+    if v.short_pct is not None:
+        out.append(("crypto_accepted_short", bp.customer_id, f" Short by {v.short_pct:.2f} percent, within the {format(Decimal(str(settings.nowpayments_underpay_tolerance_pct)).normalize(), 'f')} percent tolerance."))
     if row is not None and row.provider == subs.PROVIDER and row.status == "active" and _aware(row.current_period_end) and now < _aware(row.current_period_end):
         out.append(("crypto_paid_while_card_active", bp.customer_id))  # recorded, not applied: two channels must not run at once
         return {"ok": True, "recorded": "paid_not_applied"}

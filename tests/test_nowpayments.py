@@ -567,16 +567,16 @@ def test_terminal_statuses_are_recorded_and_grant_nothing(app, fake, tg, status,
             assert tg.owner_has(alert)
         else:
             assert tg.to_owner == []
-        assert pay(c, fake, cid, status=status, pay_amount=10.04, actually_paid=0, issue_row=False).json() == {"ok": True, "duplicate": True}  # replay
+        same = 3.0 if status == "partially_paid" else 0
+        assert pay(c, fake, cid, status=status, pay_amount=10.04, actually_paid=same, issue_row=False).json() == {"ok": True, "duplicate": True}  # replay
 
 
-def test_partially_paid_grants_nothing_even_if_the_record_claims_the_full_amount(app, fake, tg):
-    """The status decides first: the PDF advises against delivering on partially_paid, whatever the numbers say."""
+def test_partially_paid_is_judged_by_the_amount_rule_like_finished(app, fake, tg):
+    """A record NOWPayments labels partially_paid whose amount covers the price is accepted by the same rule as a finished one (tests/test_nowpayments_partially_paid.py has the boundary and the alert)."""
     with app() as c:
         cid = customer(c)
         r = pay(c, fake, cid, status="partially_paid", pay_amount=10.04, actually_paid=10.04)
-        assert r.json() == {"ok": True, "recorded": "underpaid"} and not entitled(cid) and sub_row(cid) is None and bp_state()[0] == "underpaid"
-    assert tg.owner_has("crypto_underpaid")
+        assert r.json() == {"ok": True, "applied": True} and entitled(cid) and bp_state()[0] == "paid"
 
 
 def test_a_refund_after_payment_is_recorded_and_alerted_but_never_revokes(app, fake, tg):
