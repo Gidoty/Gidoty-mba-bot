@@ -122,15 +122,6 @@ def _price_from_env(raw: str | None) -> str:
     return str(value) if value.is_finite() and value > 0 else ""
 
 
-def _tolerance_from_env(raw: str | None) -> float:
-    """The underpay tolerance in percent: 0 to 10, malformed or out of range means the decided 1.0."""
-    try:
-        value = float((raw or "1.0").strip())
-    except ValueError:
-        return 1.0
-    return value if 0.0 <= value <= 10.0 else 1.0
-
-
 def parse_verify_mode(raw: str | None) -> str:
     """off | log | enforce. Anything unrecognised is OFF (today's behaviour), never enforce by accident."""
     value = (raw or "").strip().lower()
@@ -583,7 +574,6 @@ class Settings:
     nowpayments_ipn_secret: str | None = field(default=None, repr=False)
     nowpayments_pay_currency: str | None = None  # the code found by the probe, for example usdtbsc. Unset = the routes answer 503
     nowpayments_price_usd: str = "10"  # a decimal string; "" means NOWPAYMENTS_PRICE_USD was set to something malformed, zero or negative (checkout then refuses)
-    nowpayments_underpay_tolerance_pct: float = 1.0  # owner decision D8
     nowpayments_ipn_url: str | None = None  # the public URL of POST /api/billing/nowpayments/ipn, sent with each invoice
     # --- Security hardening (docs/security/). Every switch is OFF / unset by default:
     # with all of them off the application behaves exactly as before they existed.
@@ -831,7 +821,6 @@ def load_settings() -> Settings:
         nowpayments_ipn_secret=os.environ.get("NOWPAYMENTS_IPN_SECRET") or None,
         nowpayments_pay_currency=(os.environ.get("NOWPAYMENTS_PAY_CURRENCY") or "").strip().lower() or None,
         nowpayments_price_usd=_price_from_env(os.environ.get("NOWPAYMENTS_PRICE_USD")),
-        nowpayments_underpay_tolerance_pct=_tolerance_from_env(os.environ.get("NOWPAYMENTS_UNDERPAY_TOLERANCE_PCT")),
         nowpayments_ipn_url=os.environ.get("NOWPAYMENTS_IPN_URL") or None,
         precheck_max_leverage=min(1000.0, max(1.0, _env_float("PRECHECK_MAX_LEVERAGE", 125.0))),
         precheck_tiers_cache_max_age_seconds=min(86400.0, max(0.0, _env_float("PRECHECK_TIERS_CACHE_MAX_AGE_SECONDS", 21600.0))),

@@ -114,7 +114,7 @@ def test_an_underpaid_payment_says_how_much_is_short(app, fake):
         assert inv["stage"] == "underpaid" and inv["short_usd"] == "4.00"
     with app() as c:
         cid = customer(c, "other@example.com")
-        pay(c, fake, cid, order="mbacrypto_ref2", pid=7001, pay_amount=10.0, actually_paid=9.0)  # finished but below the tolerance
+        pay(c, fake, cid, order="mbacrypto_ref2", pid=7001, pay_amount=10.0, actually_paid=9.0)  # finished but below the price
         assert status(c)["invoice"]["stage"] == "underpaid" and status(c)["invoice"]["short_usd"] == "1.00"
 
 
@@ -369,7 +369,7 @@ def test_the_check_finds_the_payment_from_the_database_after_a_restart_in_enforc
         assert body["stage"] == "confirmed" and body["recorded"] is True and entitled(cid)
 
 
-def test_the_check_applies_a_partially_paid_payment_within_the_tolerance_once_and_with_the_ipn_s_result(app, fake, tg):
+def test_the_check_applies_a_partially_paid_payment_of_exactly_the_price_once_and_with_the_ipn_s_result(app, fake, tg):
     """A notification lost while the service was in observe mode or restarting: the customer's check reads the payment and applies it by the same rule as the IPN, once."""
     with app() as c:
         cid = customer(c)

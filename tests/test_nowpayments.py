@@ -194,20 +194,19 @@ def approx(a, b, seconds=30):
 # ====================================================================== settings
 def test_settings_default_off_and_parse_safely(monkeypatch):
     for k in ("NOWPAYMENTS_ENABLED", "NOWPAYMENTS_IPN_MODE", "NOWPAYMENTS_API_KEY", "NOWPAYMENTS_IPN_SECRET", "NOWPAYMENTS_PAY_CURRENCY", "NOWPAYMENTS_PRICE_USD",
-              "NOWPAYMENTS_UNDERPAY_TOLERANCE_PCT", "NOWPAYMENTS_IPN_URL"):
+              "NOWPAYMENTS_IPN_URL"):
         monkeypatch.delenv(k, raising=False)
     s = load_settings()
     assert (s.nowpayments_enabled, s.nowpayments_ipn_mode, s.nowpayments_api_key, s.nowpayments_ipn_secret, s.nowpayments_pay_currency) == (False, "off", None, None, None)
-    assert (s.nowpayments_price_usd, s.nowpayments_underpay_tolerance_pct, s.nowpayments_ipn_url) == ("10", 1.0, None)
+    assert (s.nowpayments_price_usd, s.nowpayments_ipn_url) == ("10", None)
     assert "api" not in repr(s).lower() or API_KEY not in repr(s)
     for raw, mode in ((None, "off"), ("", "off"), ("1", "off"), ("true", "off"), ("ENFORCE", "enforce"), (" Observe ", "observe"), ("log", "off")):
         assert parse_ipn_mode(raw) == mode  # anything unrecognised is off, never enforce by accident
     monkeypatch.setenv("NOWPAYMENTS_PRICE_USD", "-3")
-    monkeypatch.setenv("NOWPAYMENTS_UNDERPAY_TOLERANCE_PCT", "banana")
+    monkeypatch.setenv("NOWPAYMENTS_UNDERPAY_TOLERANCE_PCT", "5")  # retired: the setting no longer exists, so it can not loosen the rule by accident
     s = load_settings()
-    assert s.nowpayments_price_usd == "" and s.nowpayments_underpay_tolerance_pct == 1.0  # an invalid price is NOT replaced by 10: the checkout refuses (tests/test_billing_renewal_recovery.py)
-    monkeypatch.setenv("NOWPAYMENTS_UNDERPAY_TOLERANCE_PCT", "50")
-    assert load_settings().nowpayments_underpay_tolerance_pct == 1.0
+    assert not hasattr(s, "nowpayments_underpay_tolerance_pct")
+    assert s.nowpayments_price_usd == ""  # an invalid price is NOT replaced by 10: the checkout refuses (tests/test_billing_renewal_recovery.py)
 
 
 def test_the_two_secrets_are_registered_for_log_redaction(monkeypatch):
@@ -520,28 +519,28 @@ def test_pending_statuses_grant_nothing_and_only_note_that_the_payment_was_seen(
             assert s.query(PaymentEvent).one().outcome == f"seen:{status}"
 
 
-def test_the_tolerance_edge_is_one_percent_of_the_invoices_own_rate(app, fake, tg):
-    # price 10, pay_amount 10.00: paying 9.90 is exactly 99 percent (allowed); 9.89 is below
-    for i, (paid, ok) in enumerate([(9.90, True), (9.89, False), (10.0, True), (9.9999, True), (5.0, False), (0, False)]):
+def test_the_edge_is_the_price_itself_on_what_was_sent(app, fake, tg):
+    # price 10: exactly 10 grants, anything below does not, however small the shortfall (no tolerance)
+    for i, (paid, ok) in enumerate([(10.0, True), (9.999999, False), (9.99, False), (9.90, False), (5.0, False), (0, False), (10.00706448, True)]):
         with app() as c:
             cid = customer(c, f"edge{i}@example.com")
             ref = f"mbacrypto_edge{i}"
-            r = pay(c, fake, cid, order=ref, pay_amount=10.0, actually_paid=paid, pid=7000 + i)
+            pay(c, fake, cid, order=ref, pay_amount=10.0, actually_paid=paid, pid=7000 + i)
             assert (sub_row(cid) is not None) is ok, paid
             assert bp_state(ref)[0] == ("paid" if ok else "underpaid")
             assert entitled(cid) is ok
     assert tg.owner_has("crypto_underpaid")
 
 
-def test_the_amount_rule_uses_the_invoices_rate_not_the_asset_count(app, fake):
-    # the invoice asked for 10.04 USDT for USD 10; paying 10.04 is full even though the asset count is not 10
+def test_the_amount_is_what_was_sent_and_the_invoices_rate_only_guards_the_floor(app, fake):
+    # the invoice asked for 10.04 USDT for USD 10; paying 10.04 grants
     with app() as c:
         cid = customer(c)
         pay(c, fake, cid, pay_amount=10.04, actually_paid=10.04)
         assert entitled(cid)
     with app() as c:
         cid = customer(c, "b@example.com")
-        pay(c, fake, cid, order="mbacrypto_ref2", pay_amount=20.0, actually_paid=10.04, pid=2)  # half of what was asked
+        pay(c, fake, cid, order="mbacrypto_ref2", pay_amount=20.0, actually_paid=10.04, pid=2)  # half of what was asked: the coin is worth about 0.5 USD at the invoice's rate, so it is held (the safety floor)
         assert not entitled(cid) and bp_state("mbacrypto_ref2")[0] == "underpaid"
 
 

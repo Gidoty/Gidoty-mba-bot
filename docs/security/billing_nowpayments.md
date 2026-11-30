@@ -15,7 +15,6 @@ No migration: `billing_payments`, `subscriptions` and `billing_notices` already 
 | NOWPAYMENTS_PAY_CURRENCY | unset | `usdtbsc` (the probe's answer). Unset: checkout answers 503. |
 | NOWPAYMENTS_IPN_URL | unset | The public address of the IPN route, sent with each invoice. Unset: checkout answers 503. |
 | NOWPAYMENTS_PRICE_USD | 10 | Price in USD. Unset or empty means 10. A malformed, zero or negative value is NOT replaced by 10 (22 Nov 2026): the checkout refuses to create an invoice (the customer sees that crypto payment is not available), the crypto button is hidden, and the service logs one operator line, `nowpayments: NOWPAYMENTS_PRICE_USD is malformed, zero or negative; refusing to create an invoice`. Every invoice logs `nowpayments: creating an invoice for price_usd=<amount>`, so a variable that was not loaded (an unset variable is 10) shows in the journal. Settings are read from the running process's environment: after changing the value, restart the service. |
-| NOWPAYMENTS_UNDERPAY_TOLERANCE_PCT | 1.0 | Decision D8. A malformed or out-of-range (not 0 to 10) value counts as 1.0. |
 The API key and IPN secret are registered with the log redaction. Rollback: unset NOWPAYMENTS_ENABLED (or set the mode to off) and restart. Rows stay and are ignored.
 
 ## Flow
@@ -26,16 +25,18 @@ The API key and IPN secret are registered with the log redaction. Rollback: unse
 | NOWPayments status | billing_payments | Access | Owner alert |
 |---|---|---|---|
 | waiting, confirming, confirmed, sending | pending (nothing written) | none | no |
-| finished, amount rule passes | paid | YES, one month | only if overpaid by more than 5 percent |
-| finished, amount rule fails | underpaid | none | yes |
-| partially_paid | applied if the value is within the tolerance of the price (alert once: accepted short), else underpaid | one period when applied | yes |
+| finished or partially_paid, `actually_paid` >= price and rate floor passes | paid | YES, one month | only if overpaid by more than 5 percent |
+| finished or partially_paid, `actually_paid` < price | underpaid | none | yes |
+| finished or partially_paid, `actually_paid` >= price but the invoice's rate values the coin below USD 9.80 per 10 | underpaid, reason `rate_below_floor` | none | yes (its own message) |
 | failed | failed | none | yes |
 | expired | expired | none | no |
 | refunded (UNVERIFIED: not in the PDF's status list) | refunded | never revoked | yes |
 | any other status | unchanged | none | yes |
-Amount rule: `usd_value = price_amount * actually_paid / pay_amount` (the invoice's own rate, so no live rate is needed); granted if `usd_value >= 10 * (1 - 1 percent)`. The NOWPayments fee is the owner's, so it is never subtracted from the customer's payment. Overpayment grants ONE period and alerts; nothing is refunded automatically.
+Amount rule (owner decision, 30 Nov 2026, replacing the 1 percent tolerance D8): the subscription costs USD 10 and access is granted when `actually_paid`, what the customer SENT before NOWPayments takes its fee, counted at face value (1 USDT = 1 USD), is at least the price. Exactly 10 grants; more grants ONE period (the extra is not credited toward later months, and the owner is alerted when it is more than 5 percent over); less never grants, however small the shortfall. The same rule applies to status `finished` and to `partially_paid`: NOWPayments labels a payment `partially_paid` whenever `actually_paid` is below the invoice's own `pay_amount`, and for a USD 10 invoice it asked 10.00706448 USDT, so a customer who sent exactly 10 USDT got that label. The invoice's `pay_amount` is NOT the threshold. The NOWPayments fee is the owner's cost and is never subtracted from the customer's credit. There is no tolerance setting: `NOWPAYMENTS_UNDERPAY_TOLERANCE_PCT` was removed, so no value of it can change the rule.
+
+Safety floor: if the invoice's own rate values what was sent below USD 9.80 (`price_amount x actually_paid / pay_amount < 9.80`), nothing is granted automatically. The row is `underpaid` with reason `rate_below_floor` and the owner gets one alert. This guards against a stablecoin losing its peg between the invoice and the payment; the owner reviews it in the NOWPayments dashboard.
 4. **Answers.** 200 for every final outcome (applied, duplicate, rejected, ignored, pending). 503 only when NOWPayments could not be asked (nothing was written), so it sends the notification again. 400 for a bad or missing signature in enforce mode, before anything is read.
-5. **Replay protection.** `payment_events` key `nowpayments:<payment_id>:<status>` plus the unique `billing_payments` reference. A replay answers `duplicate`. A second, different finished payment for an invoice that is already paid is alerted and not applied. A late `waiting`, `failed` or `expired` never downgrades a paid invoice. A partial payment can still be topped up to `finished`.
+5. **Replay protection.** `payment_events` key `nowpayments:<payment_id>:<status>` plus the unique `billing_payments` reference. A replay answers `duplicate`. A second, different finished payment for an invoice that is already paid is alerted and not applied. A late `waiting`, `failed` or `expired` never downgrades a paid invoice. A partial payment can still be topped up to `finished`; the status moving on never grants a second period (a `finished` notice for an invoice that already granted its period is recorded once as `already_paid` and alerted once). The `partially_paid` key also carries `actually_paid`, so a top-up that keeps the label is a new event.
 6. **Atomicity.** The writes of one IPN start an explicit transaction first (the same reason as for Paystack: with pysqlite a row written inside a savepoint would otherwise survive a later error). A failure halfway rolls everything back; the redelivery then goes through.
 7. **No write lock across a wait.** Every read (NOWPayments, Paystack) happens before the writes; Telegram alerts go out after the commit.
 

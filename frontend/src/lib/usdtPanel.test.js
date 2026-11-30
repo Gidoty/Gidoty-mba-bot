@@ -45,11 +45,14 @@ test("transfer seen: confirming; confirmed: done", () => {
 test("underpaid says how much is short and shows the reference", () => {
   const v = panelView(status({ stage: "underpaid", short_usd: "2.50" }));
   assert.equal(v.headline, "Underpaid");
-  assert.match(v.detail, /short by 2\.50 USDT/);
+  assert.match(v.detail, /short by 2\.50 USDT of the 10\.00 USDT price/);
   assert.match(v.detail, /same payment address/);
   assert.match(v.detail, /I have sent the payment/);
   assert.equal(v.showReference, true);
-  assert.match(panelView(status({ stage: "underpaid" })).detail, /less than the price/);
+  const held = panelView(status({ stage: "underpaid" }));   // no shortfall known: the payment was held, not short
+  assert.equal(held.headline, "Payment held");
+  assert.match(held.detail, /could not credit this payment automatically/);
+  assert.equal(held.showReference, true);
 });
 
 test("a transfer seen after the PROVIDER reported the payment expired shows the reference for support; our own age never does", () => {
@@ -107,7 +110,7 @@ test("the box names the coin and network in one bold line, the exact amount when
   const box = assetBox(inv({ pay_amount: "9.954" }));
   assert.equal(box.heading, "Pay with USDT on the BSC network (BEP20)");
   assert.equal(box.amount, "Amount: 9.954 USDT");
-  assert.equal(box.warning, "Send only USDT on the BSC (BEP20) network. Send the exact amount shown on the payment page, or slightly more. An amount below it may not unlock access. Any other coin or network, for example BNB, USDT on Tron or USDT on Ethereum, is not credited automatically and may be lost.");
+  assert.equal(box.warning, "Send only USDT on the BSC (BEP20) network. Send the amount shown on the payment page, or more. Anything below 10.00 USDT is not credited. Any other coin or network, for example BNB, USDT on Tron or USDT on Ethereum, is not credited automatically and may be lost.");
 });
 
 test("with no exact amount the box shows the price in USD and says where the exact amount is", () => {
@@ -124,7 +127,7 @@ test("the coin and network come from the setting: another configured coin gives 
   const unknown = assetBox(inv({ pay_coin: { code: "xyz", known: false, asset: "XYZ", network: null, network_short: null, examples: null, label: "XYZ" } }));
   assert.equal(unknown.heading, "Pay with XYZ");
   assert.match(unknown.warning, /^Send only XYZ, exactly as the payment page shows\./);
-  assert.match(unknown.warning, /slightly more/);
+  assert.match(unknown.warning, /or more\. Anything below 10\.00 XYZ is not credited/);
   assert.equal(assetBox(inv({ pay_coin: null })), null);
 });
 
