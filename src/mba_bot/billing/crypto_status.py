@@ -75,7 +75,7 @@ def short_usd(bp: BillingPayment, events: list[PaymentEvent]) -> str | None:
     """How much the last underpaid payment was short, in USD, or None when it is unknown."""
     for e in reversed(events):
         if e.outcome == "underpaid":
-            if e.amount is None or e.amount >= bp.amount_minor:
+            if e.amount is None or Decimal(e.amount) >= npay.grant_minimum_usd(npay.expected_usd(bp)) * 100:  # paid enough to be granted: never shown as short
                 return None
             return money(Decimal(bp.amount_minor - e.amount) / Decimal(100))
     return None
@@ -85,7 +85,7 @@ def short_from_value(bp: BillingPayment, usd_value: Decimal | None) -> str | Non
     if usd_value is None:
         return None
     price = npay.expected_usd(bp)
-    return money(price - usd_value) if usd_value < price else None
+    return money(price - usd_value) if usd_value < npay.grant_minimum_usd(price) else None
 
 
 def invoice_view(db: Session, customer_id: str, settings: Settings, now: datetime) -> dict:

@@ -1,10 +1,10 @@
-"""The amount rule for a crypto payment (owner decision, 30 Nov 2026): access is granted when what the customer SENT (actually_paid, before NOWPayments' fee, at face value: 1 USDT = 1 USD) is at least the price.
-There is no tolerance and the invoice's own pay_amount is not the threshold. The rule is the same for status finished and partially_paid (NOWPayments labels a payment partially_paid whenever actually_paid is below
-pay_amount, and for a USD 10 invoice it asked 10.00706448 USDT: live, a customer who sent exactly 10 was refused on the label).
+"""The amount rule for a crypto payment (owner decisions of 30 Nov and 1 Dec 2026): access is granted when what the customer SENT (actually_paid, before NOWPayments' fee, at face value: 1 USDT = 1 USD) is at least
+99.5 percent of the price (grant_minimum_usd: 9.95 at a 10.00 price). Customers are told to pay at least the price; NOWPayments adds about 0.076 USDT to an invoice (the page asked 10.076 for a USD 10 invoice) and the owner
+accepts that cost. The invoice's own pay_amount is not the threshold. The rule is the same for status finished and partially_paid (NOWPayments labels a payment partially_paid whenever actually_paid is below pay_amount).
 
-PROVES (fake NOWPayments, scratch SQLite): 10.00 sent of an invoice asking 10.00706448 grants for both statuses; 9.999999 and 9.99 do not; 10.00706448 grants; 25 grants ONE period and alerts once for the overpayment; a
-coin the invoice's own rate values below USD 9.80 is held with rate_below_floor and one alert; the invoice, price, asset and parent checks still come first; a later finished notice (same payment or another) never
-grants a second period and is alerted once; a short payment that is topped up grants once in total. DOES NOT PROVE: the real shape of NOWPayments' answers (unverified, as in test_nowpayments.py)."""
+PROVES (fake NOWPayments, scratch SQLite): 9.95 grants and 9.949999 does not; 10.00, 10.076 and 10.00706448 grant, for both statuses; 12 and 25 grant ONE period and flag the overpayment; 9.94 is underpaid with the right
+event; 9.95 of 10.076 does not trip the depeg floor (98 percent of price_amount, value 9.875) while a coin worth less does; the invoice, price, asset and parent checks still come first; a later finished notice (same
+payment or another) never grants a second period and is alerted once; a short payment that is topped up grants once in total. DOES NOT PROVE: the real shape of NOWPayments' answers (unverified, as in test_nowpayments.py)."""
 from __future__ import annotations
 
 import pytest
@@ -14,7 +14,8 @@ from test_security_hardening import make_app  # noqa: F401
 from mba_bot.billing import nowpayments as npay
 from mba_bot.models import PaymentEvent
 
-ASKED = 10.00706448  # what NOWPayments asked for a USD 10 invoice in the live run
+ASKED = 10.00706448  # what NOWPayments asked for a USD 10 invoice in the first live run
+PAGE = 10.076  # what the payment page asked for a USD 10 invoice in the second
 
 
 def alerts(tg, code):
@@ -33,8 +34,8 @@ def test_ten_sent_of_an_invoice_asking_10_00706448_grants_one_period(app, fake, 
 
 
 @pytest.mark.parametrize("status", ["partially_paid", "finished"])
-@pytest.mark.parametrize("sent,grants", [(10.00, True), (10.00706448, True), (9.999999, False), (9.99, False), (9.90, False), (9.80, False)])
-def test_the_edge_is_ten_on_what_was_sent(app, fake, tg, status, sent, grants):
+@pytest.mark.parametrize("sent,grants", [(10.00, True), (10.00706448, True), (9.95, True), (9.97, True), (9.949999, False), (9.94, False), (9.90, False), (9.80, False)])
+def test_the_edge_is_9_95_on_what_was_sent(app, fake, tg, status, sent, grants):
     with app() as c:
         cid = customer(c)
         r = pay(c, fake, cid, status=status, pay_amount=ASKED, actually_paid=sent)
@@ -137,8 +138,8 @@ def test_a_top_up_that_keeps_the_partially_paid_label_is_judged_again(app, fake,
         cid = customer(c)
         assert pay(c, fake, cid, status="partially_paid", pay_amount=ASKED, actually_paid=6.0).json() == {"ok": True, "recorded": "underpaid"}
         assert pay(c, fake, cid, status="partially_paid", pay_amount=ASKED, actually_paid=6.0, issue_row=False).json() == {"ok": True, "duplicate": True}
-        assert pay(c, fake, cid, status="partially_paid", pay_amount=ASKED, actually_paid=9.99, issue_row=False).json() == {"ok": True, "recorded": "underpaid"}
-        r = pay(c, fake, cid, status="partially_paid", pay_amount=ASKED, actually_paid=10.0, issue_row=False)
+        assert pay(c, fake, cid, status="partially_paid", pay_amount=ASKED, actually_paid=9.94, issue_row=False).json() == {"ok": True, "recorded": "underpaid"}
+        r = pay(c, fake, cid, status="partially_paid", pay_amount=ASKED, actually_paid=9.95, issue_row=False)
         assert r.json() == {"ok": True, "applied": True} and entitled(cid)
 
 
@@ -147,3 +148,88 @@ def test_the_tolerance_setting_is_gone(app, fake, tg):
     with app(NOWPAYMENTS_UNDERPAY_TOLERANCE_PCT="10") as c:
         cid = customer(c)
         assert pay(c, fake, cid, status="finished", pay_amount=10.0, actually_paid=9.5).json() == {"ok": True, "recorded": "underpaid"} and not entitled(cid)
+
+
+# ---------------------------------------------------------------- the 1 Dec 2026 rule: 99.5 percent of the price, and what NOWPayments adds to an invoice
+def test_the_grant_minimum_is_one_helper_with_no_setting():
+    from decimal import Decimal
+
+    assert npay.grant_minimum_usd(Decimal("10.00")) == Decimal("9.950000")
+    assert npay.grant_minimum_usd(Decimal("12.34")) == Decimal("12.278300")
+    assert npay.rate_floor_usd(Decimal("10")) == Decimal("9.80")
+    import inspect
+
+    from mba_bot.billing import crypto_status
+
+    assert "0.995" not in inspect.getsource(crypto_status) and "9.95" not in inspect.getsource(crypto_status), "the status route has no second copy of the number"
+    from mba_bot.config import Settings
+
+    assert not [f for f in Settings.__dataclass_fields__ if "tolerance" in f or "grant" in f]
+
+
+@pytest.mark.parametrize("status", ["partially_paid", "finished"])
+def test_ten_sent_of_a_page_asking_10_076_grants_and_the_floor_is_not_tripped(app, fake, tg, status):
+    with app() as c:
+        cid = customer(c)
+        r = pay(c, fake, cid, status=status, pay_amount=PAGE, actually_paid=10.00)
+        assert r.json() == {"ok": True, "applied": True} and entitled(cid) and bp_state()[0] == "paid"
+        assert not alerts(tg, "crypto_rate_below_floor") and not alerts(tg, "crypto_underpaid")
+
+
+@pytest.mark.parametrize("status", ["partially_paid", "finished"])
+def test_9_95_of_a_page_asking_10_076_grants_and_is_worth_9_875_at_the_rate(app, fake, tg, status):
+    with app() as c:
+        cid = customer(c)
+        r = pay(c, fake, cid, status=status, pay_amount=PAGE, actually_paid=9.95)   # value 10 x 9.95 / 10.076 = 9.875, above the floor of 9.80
+        assert r.json() == {"ok": True, "applied": True} and entitled(cid) and not alerts(tg, "crypto_rate_below_floor")
+
+
+@pytest.mark.parametrize("status", ["partially_paid", "finished"])
+def test_9_94_is_underpaid_with_the_right_event_and_alert(app, fake, tg, status):
+    from mba_bot.db import session_scope
+
+    with app() as c:
+        cid = customer(c)
+        r = pay(c, fake, cid, status=status, pay_amount=PAGE, actually_paid=9.94)
+        assert r.json() == {"ok": True, "recorded": "underpaid"} and not entitled(cid) and sub_row(cid) is None and bp_state()[0] == "underpaid"
+        with session_scope() as s:
+            ev = s.query(PaymentEvent).one()
+            assert ev.outcome == "underpaid" and ev.amount == 994          # the amount sent, in cents
+        assert len(alerts(tg, "crypto_underpaid")) == 1 and not alerts(tg, "crypto_rate_below_floor")
+
+
+@pytest.mark.parametrize("status", ["partially_paid", "finished"])
+def test_twelve_sent_grants_one_period_with_the_overpaid_flag(app, fake, tg, status):
+    with app() as c:
+        cid = customer(c)
+        pay(c, fake, cid, status=status, pay_amount=12.08, actually_paid=12)
+        assert entitled(cid) and bp_state()[0] == "paid" and float(bp_state()[2]) == 12.0
+        assert len(alerts(tg, "crypto_overpaid")) == 1
+        end = sub_row(cid)
+        pay(c, fake, cid, status=status, pay_amount=12.08, actually_paid=12, issue_row=False)
+        assert sub_row(cid) == end and len(alerts(tg, "crypto_overpaid")) == 1
+
+
+@pytest.mark.parametrize("sent", [10.00, 10.076, 9.95, 9.949999, 9.94, 12.0])
+def test_finished_and_partially_paid_give_the_same_verdict_for_the_same_amount(app, fake, tg, sent):
+    verdicts = []
+    for i, status in enumerate(("finished", "partially_paid")):
+        with app() as c:
+            cid = customer(c, f"same{i}@example.com")
+            verdicts.append(pay(c, fake, cid, order=f"mbacrypto_same{i}", pid=300 + i, status=status, pay_amount=PAGE, actually_paid=sent).json())
+    assert verdicts[0] == verdicts[1]
+
+
+def test_the_judge_is_pure_and_the_same_for_every_status_and_every_account():
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    settings = SimpleNamespace(nowpayments_pay_currency="usdtbsc")
+    bp = SimpleNamespace(reference="r", amount_minor=1000)
+    for sent, kind in ((Decimal("9.95"), "apply"), (Decimal("9.949999"), "underpaid"), (Decimal("10.076"), "apply")):
+        out = {}
+        for status in ("finished", "partially_paid"):
+            p = npay.Payment("1", status, "r", Decimal("10"), "usd", "usdtbsc", Decimal("10.076"), sent, None)
+            out[status] = npay.judge(p, bp, settings)
+        a, b = out["finished"], out["partially_paid"]
+        assert (a.kind, a.usd_value, a.overpaid) == (b.kind, b.usd_value, b.overpaid) and a.kind == kind, sent

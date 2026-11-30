@@ -118,6 +118,42 @@ def test_an_underpaid_payment_says_how_much_is_short(app, fake):
         assert status(c)["invoice"]["stage"] == "underpaid" and status(c)["invoice"]["short_usd"] == "1.00"
 
 
+def test_the_shortfall_uses_the_same_grant_minimum_as_the_judge(app, fake):
+    """A payment of 9.97 is granted, so it is never shown as short; 9.94 is underpaid and short of the price (the received amount is price less short). A payment held by the depeg floor was enough, so no shortfall."""
+    with app() as c:
+        cid = customer(c)
+        pay(c, fake, cid, status="partially_paid", pay_amount=10.076, actually_paid=9.94)
+        inv = status(c)["invoice"]
+        assert inv["stage"] == "underpaid" and inv["short_usd"] == "0.06"
+    with app() as c:
+        cid = customer(c, "ok97@example.com")
+        pay(c, fake, cid, order="mbacrypto_ref2", pid=7002, status="partially_paid", pay_amount=10.076, actually_paid=9.97)
+        inv = status(c)["invoice"]
+        assert inv["stage"] == "confirmed" and inv["short_usd"] is None
+    with app() as c:
+        cid = customer(c, "floor@example.com")
+        pay(c, fake, cid, order="mbacrypto_ref3", pid=7003, pay_amount=10.5, actually_paid=9.97)   # enough sent, but the coin is worth about 0.95: held
+        inv = status(c)["invoice"]
+        assert inv["stage"] == "underpaid" and inv["short_usd"] is None
+
+
+def test_the_check_button_gives_the_same_verdict_as_the_ipn_for_every_boundary(app, fake, tg):
+    for i, (sent, grants) in enumerate([(9.95, True), (9.949999, False), (9.94, False), (10.00, True), (10.076, True)]):
+        with app() as c:
+            cid = customer(c, f"chk{i}@example.com")
+            ref = f"mbacrypto_chk{i}"
+            issue(cid, ref)
+            with session_scope() as s:
+                s.query(BillingPayment).filter_by(reference=ref).one().provider_payment_id = str(9000 + i)
+            fake.payments[str(9000 + i)] = record(ref, "partially_paid", pid=9000 + i, pay_amount=10.076, actually_paid=sent)
+            body = check(c, reference=ref).json()
+            assert (body["stage"] == "confirmed") is grants and entitled(cid) is grants, sent
+        with app() as c2:   # the IPN, for another customer, gives the same state
+            cid2 = customer(c2, f"ipn{i}@example.com")
+            pay(c2, fake, cid2, order=f"mbacrypto_ipn{i}", pid=9500 + i, status="partially_paid", pay_amount=10.076, actually_paid=sent)
+            assert entitled(cid2) is grants, sent
+
+
 def test_a_transfer_is_flagged_as_late_only_after_the_providers_own_expired_status_never_by_our_age(app, fake):
     with app() as c:
         cid = customer(c)
