@@ -446,34 +446,92 @@ async def _live_level(ctx, trade, row, rows, cfg, *, price, step, min_qty, min_n
     return False
 
 
+async def _resolve_fill(ctx, trade, row, order) -> tuple[float, float | None, float | None, str | None, str]:
+    """What the partial really filled, from the exchange and never from a stand-in: (quantity, price or None, commission in the quote currency or None, the asset of a commission the bot cannot value or None,
+    where the price came from). Order of trust: the order response, then the order read back by its deterministic client id (average price and executed quantity), then the account's own fills of that order id
+    (volume weighted price and commission). Binance can answer a market order with an average of 0 before the fill is reported, so a response without a positive price is never taken as a price. The entry price
+    is never used in its place: if nothing carries a price the price is None."""
+    venue = ctx.venue
+    qty = order.filled
+    price = order.average if (order.average and order.average > 0) else None
+    fee = order.fee_quote
+    source = "response" if price is not None else "unknown"
+    fee_asset: str | None = None
+    order_id = order.order_id
+    if price is None or fee is None:
+        cid = order.client_id or lifecycle.tp_client_id(trade, row.level, row.attempts or 0)
+        try:
+            again = await venue.find_order(cid)
+        except Exception:  # noqa: BLE001 - a failed read-back falls through to the fills
+            again = None
+        if again is not None and again.filled > 0:
+            order_id = again.order_id or order_id
+            qty = again.filled
+            if price is None and again.average and again.average > 0:
+                price, source = again.average, "read_back"
+            if fee is None and again.fee_quote is not None:
+                fee = again.fee_quote
+    if price is None or fee is None:
+        try:
+            since = int(lifecycle._aware(trade.opened_at).timestamp() * 1000) - 120_000 if trade.opened_at else 0
+            fills = await venue.order_fills(order_id, since_ms=since)
+        except Exception:  # noqa: BLE001
+            fills = None
+        if fills is not None and fills["qty"] >= qty * 0.999:
+            if price is None and fills["price"] and fills["price"] > 0:
+                price, source = fills["price"], "fills"
+            if fee is None and fills["fee_quote"] is not None:
+                fee = fills["fee_quote"]
+            other = {a: v for a, v in (fills.get("other") or {}).items() if v > 0}
+            if fee is None and other:
+                fee_asset = next(iter(other)) if len(other) == 1 else "MIXED"
+    return qty, price, fee, fee_asset, source
+
+
 async def _record_fill(ctx, trade, row, rows, order, *, qty_before: float) -> None:
     session = ctx.session
     prev = [r for r in rows if r.state == TP_FILLED and r.funding_mark is not None]
     mark_prev = prev[-1].funding_mark if prev else 0.0
+    qty, price, fee, fee_asset, source = await _resolve_fill(ctx, trade, row, order)
     funding_total = await lifecycle.read_funding(ctx, trade)
-    funding, new_mark = tp.allocate_funding(funding_total, mark_prev, qty_before, order.filled)
-    price = order.average if order.average else trade.entry_price
-    gross, net = tp.part_result(trade.side, trade.entry_price, price, order.filled, order.fee_quote, funding)
-    row.state, row.reason = TP_FILLED, row.reason if row.reason in ("remainder_below_minimum", "last_level") else None
-    row.filled_qty, row.avg_price, row.order_id, row.fee_quote, row.funding_alloc, row.gross_pnl, row.net_pnl, row.funding_mark = order.filled, price, order.order_id, order.fee_quote, funding, gross, net, new_mark
+    funding, new_mark = tp.allocate_funding(funding_total, mark_prev, qty_before, qty)
+    if price is not None:
+        gross, net = tp.part_result(trade.side, trade.entry_price, price, qty, fee, funding)
+    else:
+        gross = net = None  # never a made-up zero: the part is filled, its price is unknown
+    row.state = TP_FILLED
+    row.reason = "fill_price_unknown" if price is None else (row.reason if row.reason in ("remainder_below_minimum", "last_level") else None)
+    row.filled_qty, row.avg_price, row.order_id, row.fee_quote, row.funding_alloc, row.gross_pnl, row.net_pnl, row.funding_mark = qty, price, order.order_id or row.order_id, fee, funding, gross, net, new_mark
+    row.fee_asset = fee_asset
     if row.stop_state == "none_needed" and trade.protective_kind == venue_mod.KIND_FUTURES_REDUCE:
         row.stop_state = "pending"  # a stop that does not shrink with the position is replaced after the partial
     session.commit()
     ctx.session.refresh(trade)
     pair = lifecycle._pair(ctx, trade)
-    logger.info(tp.journal_line(mode=ctx.settings.take_profit_mode, kind=tp.kind_of(is_paper=False, is_demo=bool(ctx.is_demo or trade.is_demo)), trade=_tid(trade), level=row.level, what="closed_part",
-                                qty=order.filled, price=price, gross=gross, net=("unknown" if net is None else net)))
-    await lifecycle._notify(ctx, f"[{lifecycle._mode_tag(ctx)}] Take profit {row.level} on {pair}: closed {order.filled:g} at {price:.4f}. The rest of the position stays protected by its stop.")
+    kind = tp.kind_of(is_paper=False, is_demo=bool(ctx.is_demo or trade.is_demo))
+    logger.info(tp.journal_line(mode=ctx.settings.take_profit_mode, kind=kind, trade=_tid(trade), level=row.level, what="closed_part", qty=qty, price=("unknown" if price is None else price),
+                                source=source, gross=("unknown" if gross is None else gross), net=("unknown" if net is None else net)))
+    if price is None:
+        # one owner alert per trade and level (a masked tail of the trade id, nothing else): the order filled, the price could not be read from the exchange
+        if protection_guard.should_alert(lifecycle._safe_account_id(ctx), "-", f"tp_price_unknown:{_tid(trade)}:{row.level}", now=ctx.now, repeat_hours=24.0 * 365):
+            from . import strategy_guards
+
+            await strategy_guards.alert_owner(ctx.settings, f"Take profit {row.level} on trade ...{_tid(trade)[-4:]}: the partial close filled {qty:g} but its price could not be read from the exchange (order response, read-back and fills all empty). "
+                                                           f"The row says 'fill_price_unknown' and its result is left empty; nothing was guessed. The rest of the position stays protected.")
+        await lifecycle._notify(ctx, f"[{lifecycle._mode_tag(ctx)}] Take profit {row.level} on {pair}: closed {qty:g}. The fill price is being confirmed. The rest of the position stays protected by its stop.")
+        return
+    await lifecycle._notify(ctx, f"[{lifecycle._mode_tag(ctx)}] Take profit {row.level} on {pair}: closed {qty:g} at {price:.4f}. The rest of the position stays protected by its stop.")
 
 
 def _record_full_close(session, trade, row, prev_filled, qty, reason) -> None:
     """The level closed everything that remained through lifecycle.execute_exit: the row takes the remainder of the trade's own gross result and funding, so the rows and the trade add up on those. The fee of this
     last part stays unknown in the row (the trade's fee columns are for reports only: no trading code reads them, tests/test_fee_capture.py); the report reads the trade's total fee and shows it beside the rows."""
     session.refresh(trade)
-    gross_prev = sum(r.gross_pnl or 0.0 for r in prev_filled)
+    gross_known = all(r.gross_pnl is not None for r in prev_filled)  # a part whose price is unknown makes the remainder's share unknown too: never a made-up zero
+    gross_prev = sum(r.gross_pnl for r in prev_filled) if gross_known else 0.0
     mark = prev_filled[-1].funding_mark if prev_filled and prev_filled[-1].funding_mark is not None else 0.0
     funding = (trade.funding_quote - mark) if trade.funding_quote is not None else None
-    gross = (trade.pnl - gross_prev) if trade.pnl is not None else None
+    gross = (trade.pnl - gross_prev) if (trade.pnl is not None and gross_known) else None
     row.state, row.reason, row.filled_qty = TP_FILLED, reason, qty
     row.avg_price = trade.exit_price
     row.gross_pnl, row.funding_alloc, row.funding_mark = gross, funding, trade.funding_quote

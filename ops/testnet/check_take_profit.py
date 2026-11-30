@@ -78,6 +78,35 @@ def _list_text(rows: list[dict]) -> str:
     return "; ".join(f"{(o.get('clientOrderId') or '?')[-14:]} {_kind(o)} qty={o.get('amount')} trigger={o.get('stopPrice') or o.get('triggerPrice')}" for o in rows)
 
 
+async def _check_recorded_fill(venue, report: Report, open_id: str, tp_id: str, lot: float) -> None:
+    """The take-profit layer records a partial's fill price and commission from the exchange (order read back by its client id, then the order's own fills). This reads them the way the bot does and FAILS when the
+    price is missing, zero or only the entry price, or when the commission cannot be read. (The earlier version of this check never exercised the recording code and only looked at whether orders were accepted,
+    so a price of 0 in the first order response, recorded by the bot as the entry price, went unnoticed.)"""
+    step = "3c recorded partial: fill price and commission"
+    try:
+        entry_order = await venue.find_order(open_id)
+        part = await venue.find_order(tp_id)
+        fills = await venue.order_fills(part.order_id, since_ms=int(time.time() * 1000) - 600_000) if part is not None else None
+    except Exception as exc:  # noqa: BLE001
+        report.add(step, f"FAIL: could not read the partial back ({type(exc).__name__})")
+        return
+    entry = entry_order.average if entry_order is not None else None
+    price = (part.average if part is not None and part.average and part.average > 0 else None) or (fills["price"] if fills else None)
+    fee = (fills["fee_quote"] if fills else None)
+    if fee is None and part is not None:
+        fee = part.fee_quote
+    other = (fills or {}).get("other") or {}
+    if not price or price <= 0:
+        report.add(step, "FAIL: no fill price could be read for the partial (the bot would store 'price unknown')")
+    elif entry and abs(price - entry) < 1e-12 and not (fills and abs(fills["price"] - entry) < 1e-12):
+        report.add(step, f"FAIL: the price the read-back gives ({price}) equals the entry price but the fills say {fills['price'] if fills else 'nothing'}")
+    elif fee is None and not other:
+        report.add(step, f"FAIL: price {price} read, but no commission could be read (neither in the quote currency nor in another asset)")
+    else:
+        note = " (equals the entry price; the fills agree, so the market had not moved)" if entry and abs(price - entry) < 1e-12 else ""
+        report.add(step, f"OK price {price}, qty {lot}, commission {fee if fee is not None else 'paid in ' + ','.join(other)}{note}")
+
+
 async def run_check(client, venue, report: Report, *, confirm=None) -> bool:
     """The whole check against `client` (a demo client). True when it finished and left nothing behind. `confirm`, if given, is called before any order is sent (it returns False to stop)."""
     symbol = venue.symbol
@@ -105,7 +134,8 @@ async def run_check(client, venue, report: Report, *, confirm=None) -> bool:
         if confirm is not None and not confirm(symbol, total):
             report.add("start", "stopped by you before any order")
             return False
-        await client.create_order(symbol, "market", "buy", total, None, {"clientOrderId": _cid("open")})
+        open_id = _cid("open")
+        await client.create_order(symbol, "market", "buy", total, None, {"clientOrderId": open_id})
         opened = True
         report.add("1 open long", f"position {abs(await venue.signed_position())}")
 
@@ -127,6 +157,7 @@ async def run_check(client, venue, report: Report, *, confirm=None) -> bool:
         except Exception as exc:  # noqa: BLE001
             report.add("3 partial close, reduceOnly market, one lot", _describe(exc))
         await asyncio.sleep(1.5)
+        await _check_recorded_fill(venue, report, open_id, tp_id, lot)
         report.add("3b position after the partial", f"{abs(await venue.signed_position())} (expected {lot})")
         report.add("4 what rests after the partial (is stop R still there, and with what quantity?)", _list_text(await _resting(client, symbol)))
         c_id = _cid("C")
