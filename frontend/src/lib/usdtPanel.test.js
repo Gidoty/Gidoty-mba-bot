@@ -46,8 +46,8 @@ test("underpaid says how much is short and shows the reference", () => {
   const v = panelView(status({ stage: "underpaid", short_usd: "2.50" }));
   assert.equal(v.headline, "Underpaid");
   assert.match(v.detail, /short by 2\.50 USDT of the 10\.00 USDT price/);
-  assert.match(v.detail, /same payment address/);
-  assert.match(v.detail, /I have sent the payment/);
+  assert.equal(v.detail, "We received less than the price. You are short by 2.50 USDT of the 10.00 USDT price. Please open a new invoice, or contact support and quote the reference.");
+  assert.ok(!/same payment address|top it up/.test(v.detail), "no promise that a top-up is credited");
   assert.equal(v.showReference, true);
   const held = panelView(status({ stage: "underpaid" }));   // no shortfall known: the payment was held, not short
   assert.equal(held.headline, "Payment held");
@@ -110,7 +110,8 @@ test("the box names the coin and network in one bold line, the exact amount when
   const box = assetBox(inv({ pay_amount: "9.954" }));
   assert.equal(box.heading, "Pay with USDT on the BSC network (BEP20)");
   assert.equal(box.amount, "Amount: 9.954 USDT");
-  assert.equal(box.warning, "Send only USDT on the BSC (BEP20) network. Send the amount shown on the payment page, or more. Anything below 10.00 USDT is not credited. Any other coin or network, for example BNB, USDT on Tron or USDT on Ethereum, is not credited automatically and may be lost.");
+  assert.equal(box.warning, "Send only USDT on the BSC (BEP20) network. Send the amount shown on the payment page, or more. Make sure you send at least 10.00 USDT. A payment below 10.00 USDT is not credited. If your exchange takes a withdrawal fee out of the amount, add the fee so that the full amount arrives. Any other coin or network, for example BNB, USDT on Tron or USDT on Ethereum, is not credited automatically and may be lost.");
+  assert.equal(box.warning.split("10.00").length - 1, 2, "the minimum is said once (two mentions in the one sentence pair), not again elsewhere");
 });
 
 test("with no exact amount the box shows the price in USD and says where the exact amount is", () => {
@@ -122,12 +123,16 @@ test("the coin and network come from the setting: another configured coin gives 
   const trc = { code: "usdttrc20", known: true, asset: "USDT", network: "the Tron network (TRC20)", network_short: "Tron (TRC20)", examples: "BNB or USDT on Ethereum", label: "USDT on Tron (TRC20)" };
   const box = assetBox(inv({ pay_coin: trc, pay_amount: "10.01" }));
   assert.equal(box.heading, "Pay with USDT on the Tron network (TRC20)");
-  assert.match(box.warning, /^Send only USDT on the Tron \(TRC20\) network\./);
+  assert.match(box.warning, /^Send only USDT on the Tron \(TRC20\) network\. Send the amount shown on the payment page, or more\. Make sure you send at least 10\.00 USDT\. A payment below 10\.00 USDT is not credited\. If your exchange takes a withdrawal fee out of the amount, add the fee so that the full amount arrives\. Any other coin or network, for example BNB or USDT on Ethereum,/);
   assert.ok(!box.warning.includes("BSC"));
   const unknown = assetBox(inv({ pay_coin: { code: "xyz", known: false, asset: "XYZ", network: null, network_short: null, examples: null, label: "XYZ" } }));
   assert.equal(unknown.heading, "Pay with XYZ");
   assert.match(unknown.warning, /^Send only XYZ, exactly as the payment page shows\./);
-  assert.match(unknown.warning, /or more\. Anything below 10\.00 XYZ is not credited/);
+  assert.match(unknown.warning, /or more\. Make sure you send at least 10\.00 XYZ\. A payment below 10\.00 XYZ is not credited\. If your exchange takes a withdrawal fee out of the amount, add the fee so that the full amount arrives\./);
+  const noPrice = assetBox(inv({ price_usd: null }));   // no price: the old wording, no number, and no minimum sentence
+  assert.equal(noPrice.warning, "Send only USDT on the BSC (BEP20) network. Send the amount shown on the payment page, or more. Anything below the price is not credited. If your exchange takes a withdrawal fee out of the amount, add the fee so that the full amount arrives. Any other coin or network, for example BNB, USDT on Tron or USDT on Ethereum, is not credited automatically and may be lost.");
+  assert.ok(!noPrice.warning.includes("Make sure you send at least"));
+  assert.ok(assetBox(inv({ price_usd: "12.50" })).warning.includes("at least 12.50 USDT"), "the number comes from the invoice, never a constant");
   assert.equal(assetBox(inv({ pay_coin: null })), null);
 });
 

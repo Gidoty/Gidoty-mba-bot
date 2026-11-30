@@ -26,7 +26,9 @@ export function assetBox(inv) {
   if (!c || !c.asset) return null;
   const heading = c.known ? `Pay with ${c.asset} on ${c.network}` : `Pay with ${c.asset}`;
   const amount = inv.pay_amount ? `Amount: ${inv.pay_amount} ${c.asset}` : inv.price_usd ? `Price: USD ${inv.price_usd}. The exact amount in ${c.asset} is shown on the payment page.` : null;
-  const exact = `Send the amount shown on the payment page, or more. Anything below ${inv.price_usd ? `${inv.price_usd} ${c.asset}` : "the price"} is not credited.`;
+  // The minimum comes from the invoice's own price (the status route's price_usd, shown as the server formats it) and is said ONCE, here. With no price the old wording stays and no number is shown.
+  const minimum = inv.price_usd ? `Make sure you send at least ${inv.price_usd} ${c.asset}. A payment below ${inv.price_usd} ${c.asset} is not credited.` : "Anything below the price is not credited.";
+  const exact = `Send the amount shown on the payment page, or more. ${minimum} If your exchange takes a withdrawal fee out of the amount, add the fee so that the full amount arrives.`;
   const warning = c.known
     ? `Send only ${c.asset} on the ${c.network_short} network. ${exact} Any other coin or network, for example ${c.examples}, is not credited automatically and may be lost.`
     : `Send only ${c.asset}, exactly as the payment page shows. ${exact} Any other coin or network is not credited automatically and may be lost.`;
@@ -54,7 +56,7 @@ export function panelView(status) {
     case "underpaid": {
       const short = inv.short_usd ? `You are short by ${inv.short_usd} USDT of the ${inv.price_usd} USDT price. ` : "";
       if (!inv.short_usd) return { ...base, headline: "Payment held", detail: "We could not credit this payment automatically. Please send the reference below to support.", showReference: true, showNewInvoice: true, showSent: canCheck };
-      return { ...base, headline: "Underpaid", detail: `We received less than the price. ${short}To top it up, send the missing amount, or slightly more, to the same payment address on the payment page (open it with the button below). Then press "${SENT_LABEL}". If you need help, send the reference below to support.`, showReference: true, showNewInvoice: true, showSent: canCheck };
+      return { ...base, headline: "Underpaid", detail: `We received less than the price. ${short}Please open a new invoice, or contact support and quote the reference.`, showReference: true, showNewInvoice: true, showSent: canCheck };
     }
     case "failed":
       return { ...base, headline: "The payment failed", detail: "Nothing was taken from you by us. You can create a new invoice.", showReference: true, showNewInvoice: true };
