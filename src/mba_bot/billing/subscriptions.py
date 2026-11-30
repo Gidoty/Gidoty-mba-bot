@@ -437,8 +437,8 @@ def _settle(db: Session, customer: Customer, verdicts: list, now: datetime, aler
 # ----------------------------------------------------------------- events
 
 async def _send_alerts(settings: Settings, alerts: list, now: datetime) -> None:
-    for code, customer_id in alerts:
-        await alert_owner(settings, code, customer_id, now)
+    for code, customer_id, *rest in alerts:  # an alert may carry one extra text (a masked detail), as the third item
+        await alert_owner(settings, code, customer_id, now, detail=rest[0] if rest else "")
 
 
 async def _on_charge(db: Session, data: dict, settings: Settings, now: datetime, alerts: list) -> dict:
