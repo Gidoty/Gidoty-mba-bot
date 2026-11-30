@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { CHECK_COOLDOWN_SECONDS, EXPIRED_TITLE, POLL_SECONDS, assetBox, checkErrorMessage, checkMessage, clockOffsetMs, panelView, shouldResume } from "./usdtPanel.js";
+import { CHECK_COOLDOWN_SECONDS, EXPIRED_TITLE, GO_TO_BOT_LABEL, NEW_INVOICE_LABEL, NEW_INVOICE_NOTE, NOT_RECEIVED_TEXT, REDIRECT_SECONDS, SENT_LABEL, SUPPORT_LABEL, assetBox, checkErrorMessage, checkMessage, clockOffsetMs, panelView, receivedUsdt, shouldResume, startRedirect, supportUrl, underpaidText, POLL_SECONDS } from "./usdtPanel.js";
 
 const NOW = Date.parse("2026-11-27T12:00:00Z");
 const USDT_BSC = { code: "usdtbsc", known: true, asset: "USDT", network: "the BSC network (BEP20)", network_short: "BSC (BEP20)", examples: "BNB, USDT on Tron or USDT on Ethereum", label: "USDT on BSC (BEP20)" };
@@ -23,7 +23,19 @@ test("waiting: plain words and nothing that counts time", () => {
 test("a stage never depends on the clock: an old waiting invoice is still just waiting until the provider says otherwise", () => {
   const v = panelView(status({ issued_at: "2020-01-01T00:00:00Z" }));
   assert.equal(v.headline, "Waiting for your transfer");
-  assert.equal(v.showNewInvoice, false);
+  assert.equal(v.showNewInvoice, true);
+});
+
+test("waiting: the new-invoice button with its line under it, word for word", () => {
+  const v = panelView(status());
+  assert.equal(v.showNewInvoice, true);
+  assert.equal(NEW_INVOICE_LABEL, "Create a new invoice");
+  assert.equal(v.newInvoiceNote, "Only create a new invoice if you have not sent anything to this one.");
+  assert.equal(NEW_INVOICE_NOTE, v.newInvoiceNote);
+  for (const stage of ["confirming", "confirmed", "underpaid"]) assert.equal(panelView(status({ stage })).newInvoiceNote, null, stage);
+  const panel = src("../components/UsdtPanel.jsx");
+  assert.ok(panel.includes("view.newInvoiceNote"), "the line is printed under the button");
+  assert.ok(panel.includes("newInvoiceError") && !/!== 409|=== 409/.test(panel), "the server's message for the limit of 3 unpaid invoices (a 409) is shown as it arrives");
 });
 
 test("expired comes only from the provider's own expired status, with a new-invoice button", () => {
@@ -36,23 +48,53 @@ test("expired comes only from the provider's own expired status, with a new-invo
 test("transfer seen: confirming; confirmed: done", () => {
   assert.equal(panelView(status({ stage: "confirming" })).headline, "Transfer seen, confirming");
   const done = panelView(status({ stage: "confirmed" }));
-  assert.equal(done.headline, "Payment confirmed");
+  assert.equal(done.headline, "Payment successful");
+  assert.equal(done.detail, "Your payment is confirmed and your subscription is active. We are taking you to the bot now.");
+  assert.equal(GO_TO_BOT_LABEL, "Go to the bot");
+  assert.equal(done.showGoToBot, true);
   assert.equal(done.terminal, true);
   assert.equal(done.showNewInvoice, false);
   assert.equal(done.assetBox, null);
 });
 
-test("underpaid says how much is short and shows the reference", () => {
-  const v = panelView(status({ stage: "underpaid", short_usd: "2.50" }));
-  assert.equal(v.headline, "Underpaid");
-  assert.match(v.detail, /short by 2\.50 USDT of the 10\.00 USDT price/);
-  assert.equal(v.detail, "We received less than the price. You are short by 2.50 USDT of the 10.00 USDT price. Please open a new invoice, or contact support and quote the reference.");
-  assert.ok(!/same payment address|top it up/.test(v.detail), "no promise that a top-up is credited");
-  assert.equal(v.showReference, true);
-  const held = panelView(status({ stage: "underpaid" }));   // no shortfall known: the payment was held, not short
-  assert.equal(held.headline, "Payment held");
-  assert.match(held.detail, /could not credit this payment automatically/);
-  assert.equal(held.showReference, true);
+test("underpaid: two sentences, the received amount only when it is known, the reference and the support button, nothing to top up or pay", () => {
+  const known = panelView(status({ stage: "underpaid", short_usd: "2.50" }));
+  assert.equal(known.headline, "Payment not completed");
+  assert.equal(known.detail, "You did not pay up to the 10.00 USDT price, so your subscription was not started. Please contact support and quote the reference below. We received 7.50 USDT.");
+  const unknown = panelView(status({ stage: "underpaid" }));
+  assert.equal(unknown.headline, "Payment not completed");
+  assert.equal(unknown.detail, "You did not pay up to the 10.00 USDT price, so your subscription was not started. Please contact support and quote the reference below.");
+  for (const v of [known, unknown]) {
+    assert.equal(v.showReference, true);
+    assert.equal(v.reference, "mbacrypto_abc");
+    assert.equal(v.showSupport, true);
+    assert.equal(v.showNewInvoice, false);
+    assert.equal(v.showSent, false);
+    assert.equal(v.assetBox, null);
+    assert.ok(!/top it up|short by|same payment address|new invoice/i.test(v.detail));
+  }
+  assert.equal(SUPPORT_LABEL, "Contact support");
+  assert.equal(panelView(status({ stage: "underpaid", short_usd: "2.50" }, { check_available: true })).showSent, false, "no check button on this screen");
+});
+
+test("the received amount is worked out in cents", () => {
+  assert.equal(receivedUsdt("10.00", "2.50"), "7.50");
+  assert.equal(receivedUsdt("10.00", "0.01"), "9.99");
+  assert.equal(receivedUsdt("10.00", "0.30"), "9.70");
+  assert.equal(receivedUsdt("10.00", "10.00"), "0.00");
+  assert.equal(receivedUsdt("10.00", null), null);
+  assert.equal(receivedUsdt(null, "2.50"), null);
+  assert.equal(receivedUsdt("10.00", "12.00"), null);
+  assert.equal(receivedUsdt("10.00", "abc"), null);
+  assert.equal(underpaidText(null, null), "You did not pay up to the price, so your subscription was not started. Please contact support and quote the reference below.");
+});
+
+test("the support button uses the support WhatsApp number the site already has, with the reference in the message", () => {
+  const url = supportUrl("mbacrypto_abc");
+  assert.ok(url.startsWith("https://wa.me/2348124228730?text="));
+  assert.ok(decodeURIComponent(url).endsWith("Reference: mbacrypto_abc"));
+  const panel = src("../components/UsdtPanel.jsx");
+  assert.ok(panel.includes("supportUrl(view.reference)") && panel.includes("SUPPORT_LABEL"));
 });
 
 test("a transfer seen after the PROVIDER reported the payment expired shows the reference for support; our own age never does", () => {
@@ -60,7 +102,7 @@ test("a transfer seen after the PROVIDER reported the payment expired shows the 
   assert.equal(late.headline, "A payment was detected after this invoice expired");
   assert.equal(late.showReference, true);
   assert.equal(late.reference, "mbacrypto_abc");
-  assert.equal(panelView(status({ stage: "confirmed", detected_after_expiry: true })).headline, "Payment confirmed");
+  assert.equal(panelView(status({ stage: "confirmed", detected_after_expiry: true })).headline, "Payment successful");
   assert.equal(panelView(status({ stage: "confirming", issued_at: "2020-01-01T00:00:00Z" })).headline, "Transfer seen, confirming");
 });
 
@@ -77,15 +119,21 @@ test("failed and refunded say so and keep the reference", () => {
   assert.equal(panelView(status({ stage: "refunded" })).showReference, true);
 });
 
-test("the check button shows while waiting, underpaid and after expiry, only when the server can check, and never while confirming or once confirmed", () => {
+test("the check button shows while waiting and after expiry, only when the server can check, and never while confirming or once confirmed", () => {
   const on = (over) => panelView(status(over, { check_available: true }));
   assert.equal(panelView(status({}, { check_available: false })).showSent, false);
-  for (const stage of ["waiting", "underpaid", "expired"]) assert.equal(on({ stage }).showSent, true, stage);
-  for (const stage of ["confirming", "confirmed", "failed", "refunded", "wrong_coin"]) assert.equal(on({ stage }).showSent, false, stage);
+  for (const stage of ["waiting", "expired"]) assert.equal(on({ stage }).showSent, true, stage);
+  for (const stage of ["confirming", "confirmed", "underpaid", "failed", "refunded", "wrong_coin"]) assert.equal(on({ stage }).showSent, false, stage);
 });
 
 test("the answers to the check button are shown in plain words", () => {
-  assert.equal(checkMessage({ stage: "underpaid", short_usd: "4.00", text: "x" }), "We received less than the price. You are short by 4.00 USDT.");
+  const invoice = { price_usd: "10.00", short_usd: null };
+  assert.equal(checkMessage({ stage: "underpaid", short_usd: "4.00", text: "x" }, invoice), "You did not pay up to the 10.00 USDT price, so your subscription was not started. Please contact support and quote the reference below. We received 6.00 USDT.");
+  assert.equal(checkMessage({ stage: "underpaid", short_usd: null, text: "x" }, invoice), "You did not pay up to the 10.00 USDT price, so your subscription was not started. Please contact support and quote the reference below.");
+  assert.ok(!/short by/.test(checkMessage({ stage: "underpaid", short_usd: "4.00" }, invoice)));
+  assert.equal(checkMessage({ stage: "no_payment_seen", text: "server text" }), "We have not received your payment yet. A transfer can take a few minutes to appear. Press the button again in a minute.");
+  assert.equal(NOT_RECEIVED_TEXT, checkMessage({ stage: "no_payment_seen" }));
+  assert.equal(SENT_LABEL, "I have made the payment");
   assert.equal(checkMessage({ stage: "waiting", text: "Waiting for your transfer." }), "Waiting for your transfer.");
   assert.equal(checkMessage(null), "");
   assert.equal(CHECK_COOLDOWN_SECONDS, 15);
@@ -137,8 +185,8 @@ test("the coin and network come from the setting: another configured coin gives 
 });
 
 test("the box is shown while a transfer is expected or on its way and is gone once confirmed", () => {
-  for (const stage of ["waiting", "confirming", "underpaid"]) assert.ok(panelView(status({ stage })).assetBox, stage);
-  for (const stage of ["confirmed", "expired", "failed", "refunded", "wrong_coin"]) assert.equal(panelView(status({ stage })).assetBox, null, stage);
+  for (const stage of ["waiting", "confirming"]) assert.ok(panelView(status({ stage })).assetBox, stage);
+  for (const stage of ["confirmed", "underpaid", "expired", "failed", "refunded", "wrong_coin"]) assert.equal(panelView(status({ stage })).assetBox, null, stage);
 });
 
 test("the panel prints the box with the warning token and is not behind an info icon", () => {
@@ -180,4 +228,26 @@ test("the USDT button opens the panel instead of leaving the page", () => {
   const buttons = src("../components/SubscribeCard.jsx");
   assert.ok(buttons.includes("UsdtPanel"));
   assert.ok(buttons.includes('c.kind === "crypto"'));
+});
+
+// ---- the move to the bot after a confirmed payment
+test("a confirmed payment moves to the bot after 5 seconds, and the timer can be cleared", () => {
+  assert.equal(REDIRECT_SECONDS, 5);
+  const calls = [];
+  const timers = { set: (fn, ms) => { calls.push(["set", ms]); return 7; }, clear: (id) => calls.push(["clear", id]) };
+  let moved = 0;
+  const cancel = startRedirect(() => { moved += 1; }, REDIRECT_SECONDS, timers);
+  assert.deepEqual(calls, [["set", 5000]]);
+  cancel();
+  assert.deepEqual(calls, [["set", 5000], ["clear", 7]]);
+  assert.equal(moved, 0);
+});
+
+test("the panel starts the move only for a confirmed payment, clears the timer on unmount and on the button, refreshes the subscription state and opens Home", () => {
+  const panel = src("../components/UsdtPanel.jsx");
+  assert.ok(panel.includes("startRedirect(goToBot)") && panel.includes("if (!confirmed) return undefined;"), "the timer starts only when confirmed");
+  assert.ok(/return \(\) => \{\s*if \(cancelMove\.current\) cancelMove\.current\(\);\s*\};/.test(panel), "the effect's cleanup clears the timer when the panel goes away");
+  assert.ok(/async function goToBot\(\) \{[\s\S]*cancelMove\.current\(\)[\s\S]*onCustomerChanged\(\)[\s\S]*reloadAccount\(\)[\s\S]*navigate\(HOME_ROUTE\)/.test(panel), "the button clears the timer first, then refreshes the customer and the account, then opens Home");
+  assert.ok(panel.includes("onClick={goToBot}") && panel.includes("GO_TO_BOT_LABEL"));
+  assert.ok(panel.includes("moving.current"), "pressing the button and the timer can not both move");
 });
