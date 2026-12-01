@@ -519,9 +519,9 @@ def test_pending_statuses_grant_nothing_and_only_note_that_the_payment_was_seen(
             assert s.query(PaymentEvent).one().outcome == f"seen:{status}"
 
 
-def test_the_edge_is_the_price_itself_on_what_was_sent(app, fake, tg):
-    # price 10: exactly 10 grants, anything below does not, however small the shortfall (no tolerance)
-    for i, (paid, ok) in enumerate([(10.0, True), (9.999999, False), (9.99, False), (9.90, False), (5.0, False), (0, False), (10.00706448, True)]):
+def test_the_edge_is_99_5_percent_of_the_price_on_what_was_sent(app, fake, tg):
+    # price 10: 9.95 (99.5 percent) grants, anything below does not; the invoice's own pay_amount (10.0 here) is not the threshold
+    for i, (paid, ok) in enumerate([(10.0, True), (9.95, True), (9.949999, False), (9.94, False), (9.90, False), (5.0, False), (0, False), (10.00706448, True), (10.076, True)]):
         with app() as c:
             cid = customer(c, f"edge{i}@example.com")
             ref = f"mbacrypto_edge{i}"

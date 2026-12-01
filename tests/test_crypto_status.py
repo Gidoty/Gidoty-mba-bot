@@ -118,6 +118,42 @@ def test_an_underpaid_payment_says_how_much_is_short(app, fake):
         assert status(c)["invoice"]["stage"] == "underpaid" and status(c)["invoice"]["short_usd"] == "1.00"
 
 
+def test_the_shortfall_uses_the_same_grant_minimum_as_the_judge(app, fake):
+    """A payment of 9.97 is granted, so it is never shown as short; 9.94 is underpaid and short of the price (the received amount is price less short). A payment held by the depeg floor was enough, so no shortfall."""
+    with app() as c:
+        cid = customer(c)
+        pay(c, fake, cid, status="partially_paid", pay_amount=10.076, actually_paid=9.94)
+        inv = status(c)["invoice"]
+        assert inv["stage"] == "underpaid" and inv["short_usd"] == "0.06"
+    with app() as c:
+        cid = customer(c, "ok97@example.com")
+        pay(c, fake, cid, order="mbacrypto_ref2", pid=7002, status="partially_paid", pay_amount=10.076, actually_paid=9.97)
+        inv = status(c)["invoice"]
+        assert inv["stage"] == "confirmed" and inv["short_usd"] is None
+    with app() as c:
+        cid = customer(c, "floor@example.com")
+        pay(c, fake, cid, order="mbacrypto_ref3", pid=7003, pay_amount=10.5, actually_paid=9.97)   # enough sent, but the coin is worth about 0.95: held
+        inv = status(c)["invoice"]
+        assert inv["stage"] == "underpaid" and inv["short_usd"] is None
+
+
+def test_the_check_button_gives_the_same_verdict_as_the_ipn_for_every_boundary(app, fake, tg):
+    for i, (sent, grants) in enumerate([(9.95, True), (9.949999, False), (9.94, False), (10.00, True), (10.076, True)]):
+        with app() as c:
+            cid = customer(c, f"chk{i}@example.com")
+            ref = f"mbacrypto_chk{i}"
+            issue(cid, ref)
+            with session_scope() as s:
+                s.query(BillingPayment).filter_by(reference=ref).one().provider_payment_id = str(9000 + i)
+            fake.payments[str(9000 + i)] = record(ref, "partially_paid", pid=9000 + i, pay_amount=10.076, actually_paid=sent)
+            body = check(c, reference=ref).json()
+            assert (body["stage"] == "confirmed") is grants and entitled(cid) is grants, sent
+        with app() as c2:   # the IPN, for another customer, gives the same state
+            cid2 = customer(c2, f"ipn{i}@example.com")
+            pay(c2, fake, cid2, order=f"mbacrypto_ipn{i}", pid=9500 + i, status="partially_paid", pay_amount=10.076, actually_paid=sent)
+            assert entitled(cid2) is grants, sent
+
+
 def test_a_transfer_is_flagged_as_late_only_after_the_providers_own_expired_status_never_by_our_age(app, fake):
     with app() as c:
         cid = customer(c)
@@ -385,3 +421,29 @@ def test_the_check_applies_a_partially_paid_payment_of_exactly_the_price_once_an
         billing_router._check_limiter = SlidingWindowLimiter(clock=Clock())
         check(c)
         assert sub_row(cid) == end                      # no second period
+
+
+@pytest.mark.parametrize("mode", ["observe", "enforce"])
+def test_a_payment_of_9_97_held_by_the_depeg_floor_shows_no_shortfall_in_the_check_answer_or_the_status_route(app, fake, tg, mode):
+    """9.97 is above the grant minimum (9.95), so it is never short. It is held only because the invoice's own rate values the coin below 98 percent of the price (10 x 9.97 / 10.5 = 9.495). The check answer
+    (observe mode builds it from the judge's value through short_from_value; enforce mode from the stored invoice) and the status route must say underpaid with NO shortfall. Fails if the comparison in
+    crypto_status.short_from_value or short_usd goes back to the price."""
+    with app(NOWPAYMENTS_IPN_MODE=mode) as c:
+        cid = customer(c, f"floor-{mode}@example.com")
+        ref = f"mbacrypto_floor_{mode}"
+        issue(cid, ref)
+        with session_scope() as s:
+            s.query(BillingPayment).filter_by(reference=ref).one().provider_payment_id = "8800"
+        fake.payments["8800"] = record(ref, "partially_paid", pid=8800, pay_amount=10.5, actually_paid=9.97)
+        body = check(c, reference=ref).json()
+        assert body["stage"] == "underpaid" and body["short_usd"] is None, body
+        if mode == "enforce":
+            assert bp_state(ref)[0] == "underpaid" and not entitled(cid)
+            inv = status(c)["invoice"]
+            assert inv["stage"] == "underpaid" and inv["short_usd"] is None
+            from mba_bot.db import session_scope as _ss
+
+            with _ss() as s:
+                ev = s.query(PaymentEvent).filter_by(reference=ref).one()
+                assert ev.outcome == "underpaid" and ev.amount == 997        # the amount sent, in cents, above the grant minimum of 995
+        assert not entitled(cid)
