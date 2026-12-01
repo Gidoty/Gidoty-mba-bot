@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError, api } from "../api/client.js";
-import { CHECK_COOLDOWN_SECONDS, NEW_INVOICE_LABEL, POLL_SECONDS, SENT_LABEL, checkErrorMessage, checkMessage, clockOffsetMs, panelView, shouldResume } from "../lib/usdtPanel.js";
+import { useAccount } from "../context/AccountContext.jsx";
+import { HOME_ROUTE } from "../lib/navigation.js";
+import { CHECK_COOLDOWN_SECONDS, GO_TO_BOT_LABEL, NEW_INVOICE_LABEL, POLL_SECONDS, SENT_LABEL, SUPPORT_LABEL, checkErrorMessage, checkMessage, clockOffsetMs, panelView, shouldResume, startRedirect, supportUrl } from "../lib/usdtPanel.js";
+import { navigate } from "../useHashRoute.js";
 import { primaryButton, secondaryButton } from "./form.jsx";
 
 // Reads the state of the customer's latest USDT invoice from OUR database (GET /api/billing/crypto/status: no call to the payment provider) now and then every POLL_SECONDS while `enabled`.
@@ -37,6 +40,28 @@ export default function UsdtPanel({ invoiceUrl, onNewInvoice, newInvoiceBusy = f
   const [error, setError] = useState(null);
   const [cooldownUntil, setCooldownUntil] = useState(0);
   const [tick, setTick] = useState(Date.now());
+  const { onCustomerChanged, reloadAccount } = useAccount();
+  const view = panelView(status);
+  const confirmed = Boolean(view?.showGoToBot);
+  const cancelMove = useRef(null);
+  const moving = useRef(false);
+
+  // A confirmed payment: refresh the subscription state the app uses, then open the bot (Home, where the customer links Binance). By itself after REDIRECT_SECONDS, or at once on the button; the timer is
+  // cleared when the customer presses the button first and when the panel goes away.
+  async function goToBot() {
+    if (moving.current) return;
+    moving.current = true;
+    if (cancelMove.current) cancelMove.current();
+    await Promise.allSettled([onCustomerChanged ? onCustomerChanged() : null, reloadAccount()]);
+    navigate(HOME_ROUTE);
+  }
+  useEffect(() => {
+    if (!confirmed) return undefined;
+    cancelMove.current = startRedirect(goToBot);
+    return () => {
+      if (cancelMove.current) cancelMove.current();
+    };
+  }, [confirmed]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (cooldownUntil <= tick) return undefined;
     const id = setTimeout(() => setTick(Date.now()), 1000); // one step per second while the button waits
@@ -46,7 +71,6 @@ export default function UsdtPanel({ invoiceUrl, onNewInvoice, newInvoiceBusy = f
     reload(); // a new invoice was just created: read it now instead of waiting for the next poll
   }, [invoiceUrl, reload]);
 
-  const view = panelView(status);
   if (!view) {
     return (
       <div className="rounded-ctl border border-line bg-surface p-4" role="status">
@@ -62,7 +86,7 @@ export default function UsdtPanel({ invoiceUrl, onNewInvoice, newInvoiceBusy = f
     setMessage(null);
     try {
       const answer = await api.post("/billing/crypto/check", { reference: view.reference });
-      setMessage(checkMessage(answer));
+      setMessage(checkMessage(answer, status?.invoice));
       setCooldownUntil(Date.now() + CHECK_COOLDOWN_SECONDS * 1000);
       setTick(Date.now());
       reload();
@@ -106,12 +130,23 @@ export default function UsdtPanel({ invoiceUrl, onNewInvoice, newInvoiceBusy = f
             {busy ? "Checking..." : waitingSeconds > 0 ? `${SENT_LABEL} (wait ${waitingSeconds}s)` : SENT_LABEL}
           </button>
         )}
+        {view.showGoToBot && (
+          <button type="button" onClick={goToBot} className={`${primaryButton} w-full sm:w-auto`}>
+            {GO_TO_BOT_LABEL}
+          </button>
+        )}
+        {view.showSupport && (
+          <a href={supportUrl(view.reference)} target="_blank" rel="noopener noreferrer" className={`${primaryButton} w-full sm:w-auto`}>
+            {SUPPORT_LABEL}
+          </a>
+        )}
         {view.showNewInvoice && (
           <button type="button" onClick={onNewInvoice} disabled={newInvoiceBusy} className={`${view.showSent ? secondaryButton : primaryButton} w-full sm:w-auto`}>
             {newInvoiceBusy ? "Creating..." : NEW_INVOICE_LABEL}
           </button>
         )}
       </div>
+      {view.newInvoiceNote && <p className="mt-2 text-xs text-muted">{view.newInvoiceNote}</p>}
       <div aria-live="polite" className="mt-2">
         {message && <p className="text-sm text-fg">{message}</p>}
         {(error || newInvoiceError) && (
