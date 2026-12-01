@@ -109,19 +109,24 @@ def test_a_spot_trade_has_no_funding_and_no_funding_read(db, monkeypatch):
 
 
 def test_a_bnb_commission_is_recorded_as_asset_and_amount_and_the_quote_fee_stays_null(db, monkeypatch):
-    client, settings, aid = open_protected(monkeypatch, market="futures")
-    for f in client.fills:
-        if isinstance(f.get("fee"), dict):
-            f["fee"] = {"currency": "BNB", "cost": 0.002}
+    from helpers_live import futures_client, install, make_settings, new_account, run_cycle
+
+    client = futures_client()
     orig = client._add_fill
 
-    def bnb_fill(side, amount, price, order_id=None, fee=None):  # every later fill (the exit) is also charged in BNB
+    def bnb_fill(side, amount, price, order_id=None, fee=None):  # every fill, the entry and the exit, is charged in BNB
         return orig(side, amount, price, order_id, {"currency": "BNB", "cost": 0.002} if fee else None)
 
     client._add_fill = bnb_fill
+    install(monkeypatch, client)
+    settings = make_settings(max_notional_multiplier=100.0, protection_precheck_mode="off")
+    aid = new_account(settings, market_type="futures")
+    run_cycle(aid, settings)
+    t = the_trade(aid)
+    assert t.status == "open" and t.entry_fee_quote is None and t.fee_asset == "BNB" and t.fee_asset_amount == pytest.approx(0.002)  # the entry's share, recorded when it filled
     t = close_trade(client, settings, aid)
     assert t.status == "closed" and t.entry_fee_quote is None and t.exit_fee_quote is None  # never guessed or valued
-    assert t.fee_asset == "BNB" and t.fee_asset_amount == pytest.approx(0.004)  # entry and exit, as paid
+    assert t.fee_asset == "BNB" and t.fee_asset_amount == pytest.approx(0.004)  # entry and exit, as paid, each counted once
 
 
 def test_a_usdt_commission_records_no_other_asset(db, monkeypatch):
