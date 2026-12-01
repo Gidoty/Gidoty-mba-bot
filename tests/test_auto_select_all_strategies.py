@@ -6,6 +6,7 @@ not opted in behaves exactly as before. Fake exchange and fixed candles througho
 from __future__ import annotations
 
 import itertools
+import sys
 import json
 
 import pytest
@@ -30,6 +31,17 @@ def db(tmp_path):
     telemetry.reset_for_tests()
     opportunity.reset_for_tests()
     yield
+
+
+@pytest.fixture(autouse=True)
+def fresh_candles(monkeypatch):
+    """The candle lists below are built from the clock ("the last candle closed a minute ago"), and a signal candle must be fresh (NEW_STRATEGY_ENTRY_WINDOW_MINUTES, 10). Built once at import, they were already
+    stale for any test that ran more than 10 minutes after the modules were imported (a late position in a long run, for example the reverse file order), and seven tests failed with signal_stale. Rebuilt here for
+    every test, so each starts with candles that closed a minute ago."""
+    monkeypatch.setattr(sys.modules[__name__], "DON_FLAT", don_raw(base(41)))
+    monkeypatch.setattr(sys.modules[__name__], "DON_HIT", don_raw(_trend_breakout()))
+    monkeypatch.setattr(sys.modules[__name__], "RSI_FLAT", rsi_raw([100.0] * 60))
+    monkeypatch.setattr(sys.modules[__name__], "RSI_HIT", rsi_raw(RSI_LONG))
 
 
 def st(**over):
