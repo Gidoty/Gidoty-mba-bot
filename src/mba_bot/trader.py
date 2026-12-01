@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session, object_session
 
-from . import take_profit_run, fee_tier, profit_lock, profit_protect, opportunity, account_loss, daily_limit as daily_limit_module, demo as demo_module, donchian_trail, live_multi, reporting, small_capital, donchian, exchange, foreign_orders, kill_switch, leverage as leverage_module, risk_limits as risk_limits_module, lifecycle, multi_trade, pair_catalog, rsi_mr, pnl_labels, protection_guard, strategy_guard_rules, strategy_guards, telemetry
+from . import take_profit_run, fee_tier, profit_lock, profit_protect, profit_trough, opportunity, account_loss, daily_limit as daily_limit_module, demo as demo_module, donchian_trail, live_multi, reporting, small_capital, donchian, exchange, foreign_orders, kill_switch, leverage as leverage_module, risk_limits as risk_limits_module, lifecycle, multi_trade, pair_catalog, rsi_mr, pnl_labels, protection_guard, strategy_guard_rules, strategy_guards, telemetry
 from . import risk as risk_module
 from .billing.entitlement import is_entitled
 from .config import Settings, auto_pairs, manual_pairs
@@ -2316,6 +2316,9 @@ def _track_peak(session, trade: Trade, candles: list, price: float | None, *, no
         new = profit_protect.peak_from_candles(trade.side, trade.entry_price, int(opened.timestamp() * 1000), candles, price, trade.peak_price)
         if trade.peak_price is None or profit_protect.is_better(trade.side, new, trade.peak_price):
             trade.peak_price = new
+        worst = profit_trough.trough_from_candles(trade.side, trade.entry_price, int(opened.timestamp() * 1000), candles, price, trade.trough_price)  # the worst price since the entry (observation only)
+        if trade.trough_price is None or profit_trough.is_worse(trade.side, worst, trade.trough_price):
+            trade.trough_price = worst
     except Exception:  # noqa: BLE001 - an observation must never stop trade management
         try:
             logger.exception("trade %s: could not record the peak price", trade_id)

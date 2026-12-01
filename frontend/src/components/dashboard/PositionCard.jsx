@@ -1,4 +1,5 @@
 import { dayMonthTime, fmt, signed } from "../../lib/format.js";
+import { LABELS, PRICE_MOVE_NOTE, R_NOTE, formatPriceMove, formatR } from "../../lib/openPositions.js";
 import { fmtPrice, positionView } from "../../lib/position.js";
 import { Card, CardTitle, EmptyState, Pill } from "../ui.jsx";
 
@@ -21,7 +22,7 @@ export default function PositionCard({ position, L, unit, title = "Open position
           </span>
         }
       >
-        {title}
+        {position.pair ? <span aria-label={LABELS.pair}>{position.pair}</span> : title}
       </CardTitle>
       <p className="mb-1 font-mono">
         <span className={`text-3xl font-medium tracking-tight ${unreal > 0 ? "text-pos" : unreal < 0 ? "text-neg" : "text-muted"}`}>
@@ -29,11 +30,31 @@ export default function PositionCard({ position, L, unit, title = "Open position
         </span>
         <span className="ml-2 text-sm text-muted">{unit}</span>
       </p>
+      <p className="text-xs text-muted">{LABELS.unrealised}</p>
       {L.unrealized && unreal !== null && unreal !== undefined && <p className="text-sm text-muted">{L.unrealized}</p>}
 
       <Gauge long={long} entry={entry} stop={stop} now={now} decimals={decimals} />
 
       <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
+        <Item label={LABELS.entry}>
+          <span className="font-mono">{entry === null || entry === undefined ? "-" : fmtPrice(entry, decimals)}</span>
+        </Item>
+        <Item label={LABELS.current}>
+          <span className="font-mono">{now === null || now === undefined ? "-" : fmtPrice(now, decimals)}</span>
+        </Item>
+        <Item label={LABELS.stop}>
+          <span className="font-mono">{stop === null || stop === undefined ? "-" : fmtPrice(stop, decimals)}</span>
+        </Item>
+        {"price_move_pct" in position && (
+          <>
+            <Item label={LABELS.priceMove}>
+              <span className={`font-mono ${position.price_move_pct > 0 ? "text-pos" : position.price_move_pct < 0 ? "text-neg" : "text-muted"}`}>{formatPriceMove(position.price_move_pct)}</span>
+            </Item>
+            <Item label={LABELS.r}>
+              <span className={`font-mono ${position.r_result > 0 ? "text-pos" : position.r_result < 0 ? "text-neg" : "text-muted"}`}>{formatR(position.r_result)}</span>
+            </Item>
+          </>
+        )}
         <Item label="Stop distance">
           {v.distance === null ? (
             "-"
@@ -58,6 +79,11 @@ export default function PositionCard({ position, L, unit, title = "Open position
           <span className="font-mono">{position.opened_at ? dayMonthTime(new Date(position.opened_at).getTime()) : "-"}</span>
         </Item>
       </dl>
+      {"price_move_pct" in position && (
+        <p className="mt-3 text-xs text-muted">
+          {PRICE_MOVE_NOTE} {R_NOTE}
+        </p>
+      )}
       {v.beyondStop && <p role="alert" className="mt-3 text-sm text-neg">The price is beyond the stop. The bot is handling it; check your Binance account.</p>}
       {position.protected === true && (
         <p className="mt-3 flex items-center gap-2 text-sm text-muted">

@@ -19,6 +19,7 @@ from mba_bot.models import TP_FILLED, TP_PENDING, TP_SKIPPED, Trade, TradeTpLeve
 from mba_bot.strategy import SignalType
 
 NOW = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+TP_REVISION = "c5e8a2f4b7d1"  # the migration that adds the two take-profit tables (later migrations add other things)
 
 
 @pytest.fixture(autouse=True)
@@ -192,13 +193,13 @@ def test_the_migration_adds_exactly_two_tables_and_changes_nothing_else(tmp_path
     insp = inspect(create_engine(url))
     before = {t: {c["name"] for c in insp.get_columns(t)} for t in insp.get_table_names()}
     assert "trade_tp_levels" not in before and "take_profit_settings" not in before
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, TP_REVISION)
     insp = inspect(create_engine(url))
     after = {t: {c["name"] for c in insp.get_columns(t)} for t in insp.get_table_names()}
     assert set(after) - set(before) == {"trade_tp_levels", "take_profit_settings"}
     assert {t: cols for t, cols in after.items() if t in before} == before   # no existing table gained or lost a column
     assert {"trade_id", "level", "state", "client_order_id", "funding_alloc", "net_pnl", "stop_state"} <= after["trade_tp_levels"]
-    command.upgrade(cfg, "head")   # idempotent
+    command.upgrade(cfg, TP_REVISION)   # idempotent
     command.downgrade(cfg, "a7d3e9f1c5b2")
     assert set(inspect(create_engine(url)).get_table_names()) == set(before)
 

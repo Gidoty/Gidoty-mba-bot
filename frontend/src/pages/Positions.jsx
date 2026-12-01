@@ -1,13 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 
-import { api } from "../api/client.js";
 import PositionCard from "../components/dashboard/PositionCard.jsx";
+import useOpenPositions from "../components/dashboard/useOpenPositions.js";
 import useTrades from "../components/dashboard/useTrades.js";
 import { Card, CardTitle, EmptyState, ErrorBanner, LoadingBlock, Notice, PageHeader, Pill, UnprovenNotice } from "../components/ui.jsx";
-import { OPEN_TRADE_STATUSES } from "../constants.js";
 import { useAccount } from "../context/AccountContext.jsx";
 import { closedTrades } from "../lib/stats.js";
-import { openStatus, tradeToPosition } from "../lib/tradeStatus.js";
+import { toCardPosition } from "../lib/openPositions.js";
+import { openStatus } from "../lib/tradeStatus.js";
 import { pnlLabels, quoteCurrency } from "../pnlLabels.js";
 
 export default function Positions() {
@@ -16,18 +16,10 @@ export default function Positions() {
   const isPaper = account.mode !== "live" && !isDemo;
   const L = pnlLabels(account, { paper: isPaper });
   const unit = quoteCurrency(account) || "USDT";
-  const { status, trades, reload } = useTrades(isPaper, account.id, isDemo);
-  const [live, setLive] = useState(undefined); // GET /account/position, live accounts only
+  const { status: tradesStatus, trades } = useTrades(isPaper, account.id, isDemo); // only for the closed-trade count in the notice
+  const { status, trades: allOpen, prices, reload } = useOpenPositions(account.id);    // every open trade with the latest price of its own pair
+  const open = useMemo(() => allOpen.filter((t) => (isDemo ? t.is_demo : isPaper ? t.is_paper : !t.is_paper && !t.is_demo)), [allOpen, isDemo, isPaper]); // paper, demo and live trades are never mixed
 
-  useEffect(() => {
-    if (isPaper) {
-      setLive(null);
-      return;
-    }
-    api.get("/account/position").then(setLive).catch(() => setLive(null));
-  }, [account.id, isPaper]);
-
-  const open = useMemo(() => trades.filter((t) => OPEN_TRADE_STATUSES.includes(t.status)), [trades]);
   const closedCount = useMemo(() => closedTrades(trades).length, [trades]);
   const attention = account.runtime_status === "attention" || open.some((t) => t.status === "attention");
 
@@ -37,7 +29,7 @@ export default function Positions() {
         title="Positions"
         subtitle={isDemo ? "DEMO: open positions on Binance's demo system. No real money." : isPaper ? "Open positions in your practice environment (simulated)." : "Open positions trading with real funds."}
       />
-      <UnprovenNotice paper={isPaper} closedCount={status === "ready" ? closedCount : null} />
+      <UnprovenNotice paper={isPaper} closedCount={tradesStatus === "ready" ? closedCount : null} />
 
       {status === "error" && (
         <div>
@@ -64,7 +56,7 @@ export default function Positions() {
               <PositionCard
                 key={t.id}
                 title={isPaper ? "Open test position" : "Open position"}
-                position={tradeToPosition(t, live)}
+                position={toCardPosition(t, prices[t.pair])}
                 L={L}
                 unit={unit}
                 badge={<Pill tone={st.tone}>{st.label}</Pill>}
