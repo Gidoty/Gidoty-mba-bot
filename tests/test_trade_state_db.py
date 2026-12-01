@@ -246,7 +246,8 @@ def test_alembic_has_a_single_head_and_the_new_revision_parents_the_old_one():
     assert script.get_revision("c3f8a2d5b7e9").down_revision == "b2e7d4a9c6f1"  # the data requests table, on top of the alert marks migration
     assert script.get_revision("d4a1b7c3e9f2").down_revision == "c3f8a2d5b7e9"  # the peak price column
     assert script.get_revision("a7d3e9f1c5b2").down_revision == "d4a1b7c3e9f2"  # funding and fee asset
-    assert script.get_revision(LATEST_HEAD).down_revision == "a7d3e9f1c5b2"  # the take-profit layer's two tables
+    assert script.get_revision("c5e8a2f4b7d1").down_revision == "a7d3e9f1c5b2"  # the take-profit layer's two tables
+    assert script.get_revision(LATEST_HEAD).down_revision == "c5e8a2f4b7d1"  # the worst-price column (trades.trough_price)
 
 
 # =========================== single-instance lock ===========================
