@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { CHECK_COOLDOWN_SECONDS, EXPIRED_TITLE, GO_TO_BOT_LABEL, NEW_INVOICE_LABEL, NEW_INVOICE_NOTE, NOT_RECEIVED_TEXT, REDIRECT_SECONDS, SENT_LABEL, SUPPORT_LABEL, assetBox, checkErrorMessage, checkMessage, clockOffsetMs, panelView, receivedUsdt, shouldResume, startRedirect, supportUrl, underpaidText, POLL_SECONDS } from "./usdtPanel.js";
+import { CHECK_COOLDOWN_SECONDS, EXPIRED_TITLE, GO_TO_BOT_LABEL, NEW_INVOICE_LABEL, NEW_INVOICE_NOTE, NOT_RECEIVED_TEXT, WAITING_HINT, REDIRECT_SECONDS, SENT_LABEL, SUPPORT_LABEL, assetBox, checkErrorMessage, checkMessage, clockOffsetMs, panelView, receivedUsdt, shouldResume, startRedirect, supportUrl, underpaidText, POLL_SECONDS } from "./usdtPanel.js";
 
 const NOW = Date.parse("2026-11-27T12:00:00Z");
 const USDT_BSC = { code: "usdtbsc", known: true, asset: "USDT", network: "the BSC network (BEP20)", network_short: "BSC (BEP20)", examples: "BNB, USDT on Tron or USDT on Ethereum", label: "USDT on BSC (BEP20)" };
@@ -24,6 +24,19 @@ test("a stage never depends on the clock: an old waiting invoice is still just w
   const v = panelView(status({ issued_at: "2020-01-01T00:00:00Z" }));
   assert.equal(v.headline, "Waiting for your transfer");
   assert.equal(v.showNewInvoice, true);
+});
+
+test("waiting: the hint under the waiting text, word for word, only while the check button shows", () => {
+  const on = (over = {}) => panelView(status(over, { check_available: true }));
+  assert.equal(on().hint, 'Already sent it? Press "I have made the payment" and we check with the payment provider now.');
+  assert.equal(WAITING_HINT, on().hint);
+  assert.ok(WAITING_HINT.includes(`"${SENT_LABEL}"`), "the hint names the button by its label");
+  assert.equal(panelView(status({}, { check_available: false })).hint, null, "no check button, no hint");
+  assert.equal(panelView(status()).hint, null, "no check_available in the answer, no hint");
+  for (const stage of ["confirming", "confirmed", "underpaid", "expired", "failed", "refunded", "wrong_coin"]) assert.equal(on({ stage }).hint, null, stage);
+  assert.equal(on({ detected_after_expiry: true, stage: "confirming" }).hint, null);
+  const panel = src("../components/UsdtPanel.jsx");
+  assert.ok(panel.includes("view.hint") && panel.indexOf("view.detail") < panel.indexOf("view.hint"), "printed under the waiting text");
 });
 
 test("waiting: the new-invoice button with its line under it, word for word", () => {
