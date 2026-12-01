@@ -382,9 +382,11 @@ async def _entry_fill(ctx: LiveContext, trade: Trade, order: venue_mod.OrderInfo
         fee_quote = fills["fee_quote"] if fills["fee_quote"] is not None else order.fee_quote
         other = {a: v for a, v in (fills.get("other") or {}).items() if v > 0}
         asset = amount = None
-        if fills["fee_quote"] is None and other:
+        if other:  # the commission as paid (BNB), whether or not it could be valued: a known fee_quote beside a fee_asset is a BNB commission valued at the BNBUSDT price of the fill
             asset = next(iter(other)) if len(other) == 1 else "MIXED"
             amount = sum(other.values()) if len(other) == 1 else None
+        if fills.get("bnb_unvalued"):
+            _warn_bnb_unvalued(tid)
         fill = EntryFill(fills["price"], "fills", fee_quote, asset, amount)
     elif order.average and order.average > 0:
         fill = EntryFill(order.average, "response", order.fee_quote)
@@ -699,6 +701,8 @@ async def _fee_from_fills(venue, trade: Trade, *, order_side: str, quantity: flo
         since = int(_aware(trade.opened_at).timestamp() * 1000) - 120_000 if trade.opened_at else 0
         venue.last_fee_other = {}
         fee = await venue.fills_fee_quote(order_side=order_side, since_ms=since, max_quantity=quantity)
+        if getattr(venue, "last_bnb_unvalued", False):
+            _warn_bnb_unvalued(str(_safe_get(trade, "id", "?"))[:8])
         total = getattr(venue, "fee_other_total", None)
         if isinstance(total, dict):
             for asset, amount in (venue.last_fee_other or {}).items():
@@ -706,6 +710,19 @@ async def _fee_from_fills(venue, trade: Trade, *, order_side: str, quantity: flo
         return fee
     except Exception:  # noqa: BLE001
         return None
+
+
+_BNB_WARNED: set[str] = set()
+
+
+def _warn_bnb_unvalued(tid: str) -> None:
+    """One journal warning per trade (first 8 characters of its id): a BNB commission could not be valued (the BNBUSDT price was not readable), so its fee stays unvalued, as before."""
+    if tid in _BNB_WARNED:
+        return
+    if len(_BNB_WARNED) > 2000:
+        _BNB_WARNED.clear()
+    _BNB_WARNED.add(tid)
+    _safe_log("warning", "trade %s: a commission paid in BNB could not be valued (no BNBUSDT price for the minute of the fill); its fee stays unvalued", tid)
 
 
 def _safe_account_id(ctx) -> str:

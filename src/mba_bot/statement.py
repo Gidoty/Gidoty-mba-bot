@@ -48,6 +48,8 @@ def row_for(trade) -> dict:
         notes.append("practice trade: simulated, no fees or slippage")
     elif not fees_known:
         notes.append("fees not captured for this trade")
+    elif getattr(trade, "fee_asset", None):
+        notes.append(reporting.BNB_NOTE.rstrip("."))  # known fees beside a recorded fee asset: that commission was valued
     notes.append("funding is not recorded")
     pair = getattr(trade, "pair", None) or ""
     return {

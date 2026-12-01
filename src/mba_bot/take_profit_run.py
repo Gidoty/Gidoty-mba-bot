@@ -483,8 +483,10 @@ async def _resolve_fill(ctx, trade, row, order) -> tuple[float, float | None, fl
             if fee is None and fills["fee_quote"] is not None:
                 fee = fills["fee_quote"]
             other = {a: v for a, v in (fills.get("other") or {}).items() if v > 0}
-            if fee is None and other:
+            if other:  # as paid (BNB); with a known fee beside it the commission was valued at the BNBUSDT price of the fill
                 fee_asset = next(iter(other)) if len(other) == 1 else "MIXED"
+            if fills.get("bnb_unvalued"):
+                lifecycle._warn_bnb_unvalued(_tid(trade)[:8])
     return qty, price, fee, fee_asset, source
 
 

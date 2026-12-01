@@ -36,7 +36,7 @@ from typing import Any
 
 import ccxt.async_support as ccxt_async
 
-from . import exchange
+from . import exchange, fee_value
 
 logger = logging.getLogger(__name__)
 
@@ -393,6 +393,7 @@ class Venue:
         self.market: dict | None = None
         self.rules: MarketRules | None = None
         self.last_fee_other: dict[str, float] = {}
+        self.last_bnb_unvalued = False
         self.fee_other_total: dict[str, float] = {}
 
     async def funding_income(self, *, start_ms: int, end_ms: int) -> float | None:
@@ -436,6 +437,7 @@ class Venue:
         fills = [t for t in (trades or []) if isinstance(t, dict) and t.get("side") == order_side]
         fills.sort(key=lambda t: t.get("timestamp") or 0, reverse=True)
         covered, total = 0.0, 0.0
+        self.last_bnb_unvalued = False  # set when a BNB commission could not be valued (read by lifecycle, which writes the journal warning)
         self.last_fee_other = {}  # a commission in BNB or another asset the bot does not value, as paid, for the covered fills (read by lifecycle after this call; never used to decide anything)
         for t in fills:
             amount = _f(t.get("amount")) or 0.0
@@ -445,7 +447,9 @@ class Venue:
             fee = t.get("fees") if isinstance(t.get("fees"), list) and t.get("fees") else ([t.get("fee")] if isinstance(t.get("fee"), dict) else [])
             take_share = min(amount, max_quantity - covered) / amount
             for asset, cost in fee_other_of(fee, base=self.base, quote=self.quote).items():
-                self.last_fee_other[asset] = self.last_fee_other.get(asset, 0.0) + cost * take_share
+                self.last_fee_other[asset] = self.last_fee_other.get(asset, 0.0) + cost * take_share  # the raw amount, as paid
+            fee, unvalued = await fee_value.value_bnb_entries(fee, quote=self.quote, base=self.base, ts_ms=t.get("timestamp"))
+            self.last_bnb_unvalued = self.last_bnb_unvalued or unvalued
             part = fee_quote_of(fee, base=self.base, quote=self.quote, price=price)
             if part is None:
                 return None
@@ -465,6 +469,7 @@ class Venue:
         qty = notional = fee_total = 0.0
         fee_ok = True
         other: dict[str, float] = {}
+        bnb_unvalued = False
         for t in trades or []:
             if not isinstance(t, dict) or (t.get("order") is not None and str(t.get("order")) != str(order_id)):
                 continue
@@ -475,7 +480,9 @@ class Venue:
             notional += amount * price
             fee = t.get("fees") if isinstance(t.get("fees"), list) and t.get("fees") else ([t.get("fee")] if isinstance(t.get("fee"), dict) else [])
             for asset, cost in fee_other_of(fee, base=self.base, quote=self.quote).items():
-                other[asset] = other.get(asset, 0.0) + cost
+                other[asset] = other.get(asset, 0.0) + cost  # the raw amount, as paid
+            fee, unvalued = await fee_value.value_bnb_entries(fee, quote=self.quote, base=self.base, ts_ms=t.get("timestamp"))
+            bnb_unvalued = bnb_unvalued or unvalued
             part = fee_quote_of(fee, base=self.base, quote=self.quote, price=price)
             if part is None:
                 fee_ok = False
@@ -483,7 +490,7 @@ class Venue:
                 fee_total += part
         if qty <= 0:
             return None
-        return {"qty": qty, "price": notional / qty, "fee_quote": fee_total if fee_ok else None, "other": other}
+        return {"qty": qty, "price": notional / qty, "fee_quote": fee_total if fee_ok else None, "other": other, "bnb_unvalued": bnb_unvalued}
 
     async def prepare(self, *, managing: bool = False) -> None:
         """Load markets and verify everything a live entry on this symbol

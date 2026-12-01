@@ -22,7 +22,8 @@ MODE_LABEL = {
 }
 GIVEBACK_REPORT_R = 1.0  # a trade "closed far below its peak" when it closed more than this many R below its best price
 ASSUMED_FEE_BPS, ASSUMED_SLIPPAGE_BPS = 5.0, 11.0  # the give-back test judges "below entry net of costs" with these assumed costs (docs/safety/give_back_alarm.md)
-FUNDING_NOTE = "Net is shown only when the real fees and the Futures funding of every trade in the figure are known; funding is shown on its own line."
+FUNDING_NOTE = "Net is shown only when the real fees and the Futures funding of every trade in the figure are known; funding is shown on its own line. A commission paid in BNB is valued in USDT at the BNBUSDT price at the time of the fill."
+BNB_NOTE = "A commission paid in BNB is valued in USDT at the BNBUSDT price at the time of the fill."
 
 
 def mode_of(trade) -> str:
@@ -180,4 +181,6 @@ def daily_summary_text(today: str, closed_today, quote: str) -> str:
         else:
             known = f", fees known for {g.trades_with_fees} of {g.closed}" if g.trades_with_fees else ""
             lines.append(f"{names[m]}: {trades_text}, {g.gross_pnl:+.2f} {quote} before fees{known}")
+    if any(mode_of(t) != MODE_PAPER and getattr(t, "fee_asset", None) and _num(getattr(t, "entry_fee_quote", None)) is not None and _num(getattr(t, "exit_fee_quote", None)) is not None for t in closed_today):
+        lines.append(BNB_NOTE)  # a trade with a commission paid in BNB and known fees: its commission was valued
     return "\n".join(lines)
