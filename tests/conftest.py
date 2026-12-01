@@ -26,3 +26,18 @@ def _clear_tiers_cache():
 
     exchange.clear_tiers_cache()
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_bnb_price_network(monkeypatch):
+    """A commission paid in BNB is valued from a PUBLIC BNBUSDT candle (fee_value). No test may reach the network for it: by default the candle read fails (the commission stays unvalued, as before this feature);
+    a test that wants a price replaces `fee_value._fetch_close`. The per-minute cache is emptied for every test."""
+    from mba_bot import fee_value
+
+    async def no_network(minute_ms):
+        raise ConnectionError("no network in tests")
+
+    fee_value.clear_cache()
+    monkeypatch.setattr(fee_value, "_fetch_close", no_network)
+    yield
+    fee_value.clear_cache()
