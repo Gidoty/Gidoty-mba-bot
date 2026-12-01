@@ -273,8 +273,12 @@ def _live_account_with_trade(settings, email, status, **kw):
     return account_id
 
 
-def test_recovery_loop_only_touches_trades_that_are_not_healthy_and_startup_touches_all(db, monkeypatch):
-    settings = make_settings()
+def test_recovery_loop_only_touches_trades_that_are_not_healthy_and_startup_touches_all(db, monkeypatch, caplog):
+    """Which accounts the recovery loop reconciles. One cycle at a time (MAX_CONCURRENT_CYCLES=1): the set of accounts is what is under test, not how the cycles overlap, and a cycle that failed to start (for
+    example a locked SQLite file under CI load) can not drop an account from the list unseen. The comparison is by set, and a mismatch prints what was missing, what was extra and every warning the scheduler logged."""
+    import logging
+
+    settings = make_settings(max_concurrent_cycles=1)
     healthy = _live_account_with_trade(settings, "h@example.com", "open", protection_status="protected")
     legacy = _live_account_with_trade(settings, "l@example.com", "open")  # open, never protected
     pending = _live_account_with_trade(settings, "p@example.com", "pending")
@@ -294,12 +298,20 @@ def test_recovery_loop_only_touches_trades_that_are_not_healthy_and_startup_touc
     monkeypatch.setattr(scheduler, "reconcile_account", fake_reconcile)
     monkeypatch.setattr(scheduler, "build_notifier", lambda *a, **k: FakeNotifier())
 
-    asyncio.run(scheduler.recover_once(settings))
-    assert sorted(seen) == sorted([legacy, pending, attention, closing]), "healthy, paper and closed trades are left to the main loop"
+    def same(expected, round_name):
+        got = set(seen)
+        warnings = "\n".join(r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
+        assert len(seen) == len(got), f"{round_name}: an account was reconciled twice: {sorted(seen)}"
+        assert got == set(expected), f"{round_name}: missing {sorted(set(expected) - got)}, extra {sorted(got - set(expected))}; scheduler warnings:\n{warnings}"
 
-    seen.clear()
-    asyncio.run(scheduler.recover_once(settings, include_healthy=True))
-    assert sorted(seen) == sorted([healthy, legacy, pending, attention, closing])
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(scheduler.recover_once(settings))
+        same([legacy, pending, attention, closing], "recovery loop (healthy, paper and closed trades are left to the main loop)")
+
+        seen.clear()
+        caplog.clear()
+        asyncio.run(scheduler.recover_once(settings, include_healthy=True))
+        same([healthy, legacy, pending, attention, closing], "startup (every live, non-terminal trade)")
 
 
 def test_main_loop_and_recovery_loop_share_one_lock_per_account():
