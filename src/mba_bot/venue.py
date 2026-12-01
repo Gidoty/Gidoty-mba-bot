@@ -62,7 +62,9 @@ CONDITIONAL_KINDS = (KIND_FUTURES_CLOSE, KIND_FUTURES_REDUCE)
 SPOT_ENTRY_HEADROOM = 0.002
 
 # Used for bounded polling; patched out in tests.
-_sleep = asyncio.sleep
+_sleep = asyncio.sleep  # re-bound by tests (monkeypatch of this module attribute) so no test waits
+CANCEL_READS = 3  # after a cancel, the protective order is read back up to this many times before it is reported as still resting
+CANCEL_READ_PAUSE_SECONDS = 0.7  # between two reads: two pauses, 1.4 seconds in all, never near the 3 second ceiling
 
 
 class ProtectionUnavailable(RuntimeError):
@@ -592,7 +594,8 @@ class Venue:
         """Cancel, then read the final state. Returns that state (which may
         be "filled"/"triggered" if the stop won the race), or None if the
         order is not retrievable. Raises ProtectionStillOpen if, after the
-        cancel, it still reads as resting."""
+        cancel, it still reads as resting on each of up to CANCEL_READS reads
+        (a short pause apart, 1.4 seconds in all)."""
         conditional = kind in CONDITIONAL_KINDS
         try:
             await self.cancel_by_client_id(client_id, conditional=conditional)
@@ -600,11 +603,18 @@ class Venue:
             # A cancel that errored (including "unknown order" semantics
             # beyond OrderNotFound) is not proof of anything: read the state.
             logger.warning("protective stop cancel failed (%s); reading its state", describe_failure(exc, "cancel"))
-        final = await self.get_protection(kind=kind, client_id=client_id)
-        if final is not None and final.is_resting:
-            logger.warning("protective order still reads as resting after cancel (kind=%s state=%s)", final.kind, final.state)
-            raise ProtectionStillOpen("protective order still resting after cancel")
-        return final
+        # Binance can keep reporting a cancelled stop as resting for a moment (seen on three days in the journal). Read it again, a short pause apart, before calling it still resting.
+        final = None
+        for n in range(1, CANCEL_READS + 1):
+            final = await self.get_protection(kind=kind, client_id=client_id)
+            if final is None or not final.is_resting:
+                if n > 1:
+                    logger.info("protective order read as cancelled on read %d of %d (kind=%s)", n, CANCEL_READS, kind)
+                return final
+            if n < CANCEL_READS:
+                await _sleep(CANCEL_READ_PAUSE_SECONDS)
+        logger.warning("protective order still reads as resting after cancel (kind=%s state=%s) after %d reads", final.kind, final.state, CANCEL_READS)
+        raise ProtectionStillOpen("protective order still resting after cancel")
 
     # -- exits / exchange truth ------------------------------------------------
 

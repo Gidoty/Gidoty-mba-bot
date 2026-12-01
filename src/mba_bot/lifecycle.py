@@ -34,6 +34,7 @@ Invariants (each has tests in tests/test_protective_lifecycle.py):
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -340,6 +341,61 @@ async def _resolve_entry_submission_error(ctx: LiveContext, trade: Trade, exc: B
     return trade
 
 
+ENTRY_FILL_READS = 2  # the fills of the entry order are read once and, when they are not visible yet, once more after a short pause
+ENTRY_FILL_PAUSE_SECONDS = 0.5
+
+
+@dataclass(frozen=True)
+class EntryFill:
+    price: float
+    source: str  # "fills" | "response" | "signal"
+    fee_quote: float | None
+    fee_asset: str | None = None
+    fee_asset_amount: float | None = None
+
+
+async def _entry_fill(ctx: LiveContext, trade: Trade, order: venue_mod.OrderInfo, *, signal_price: float | None = None) -> EntryFill:
+    """The price this entry really filled at, and its commission, from the exchange. Order of preference: (1) the account's own fills of the entry order, volume weighted (they must cover the filled quantity;
+    when they are not visible yet the read is repeated once after ENTRY_FILL_PAUSE_SECONDS); (2) the average price on the order response or its read-back; (3) the SIGNAL price the trade row was created with,
+    which is never hidden: one journal warning names the trade (first 8 characters). Never raises and never blocks the protective stop beyond those two reads: a failed read is a missing read. The commission is
+    taken from the same fills (`entry_fee_quote` when every commission is convertible; otherwise the response's, or none, and `fee_asset` names an asset the bot does not value, as paid, as in docs/safety/net_pnl.md)."""
+    tid = str(_safe_get(trade, "id", "?"))[:8]
+    signal = signal_price if signal_price is not None else _safe_get(trade, "entry_price", None)  # the trade row holds the signal price only until the first record of the entry
+    fills = None
+    if order.order_id is not None:
+        try:
+            since = int(_aware(trade.opened_at).timestamp() * 1000) - 120_000 if trade.opened_at else 0
+        except Exception:  # noqa: BLE001
+            since = 0
+        for n in range(ENTRY_FILL_READS):
+            try:
+                got = await ctx.venue.order_fills(order.order_id, since_ms=since)
+            except Exception as exc:  # noqa: BLE001 - a failed read is a missing read
+                _safe_log("warning", "trade %s: the entry fills could not be read (%s)", tid, type(exc).__name__)
+                got = None
+            if got is not None and order.filled - got["qty"] <= order.filled / 1000 and got["price"] > 0:
+                fills = got
+                break
+            if n + 1 < ENTRY_FILL_READS:
+                await _sleep(ENTRY_FILL_PAUSE_SECONDS)
+    if fills is not None:
+        fee_quote = fills["fee_quote"] if fills["fee_quote"] is not None else order.fee_quote
+        other = {a: v for a, v in (fills.get("other") or {}).items() if v > 0}
+        asset = amount = None
+        if fills["fee_quote"] is None and other:
+            asset = next(iter(other)) if len(other) == 1 else "MIXED"
+            amount = sum(other.values()) if len(other) == 1 else None
+        fill = EntryFill(fills["price"], "fills", fee_quote, asset, amount)
+    elif order.average and order.average > 0:
+        fill = EntryFill(order.average, "response", order.fee_quote)
+        _safe_log("warning", "trade %s: the entry fills were not available; the entry price is the order's average", tid)
+    else:
+        fill = EntryFill(signal, "signal", order.fee_quote)
+        _safe_log("warning", "trade %s: the entry price is the SIGNAL price: neither the exchange's fills nor the order's average were available", tid)
+    _safe_log("info", "trade %s: entry price %s source=%s signal=%s", tid, fill.price, fill.source, signal)
+    return fill
+
+
 async def _after_entry(ctx: LiveContext, trade: Trade, order: venue_mod.OrderInfo, *, risk_text: str = "") -> Trade:
     venue, session = ctx.venue, ctx.session
     cid = client_id(trade, "entry")
@@ -367,8 +423,10 @@ async def _after_entry(ctx: LiveContext, trade: Trade, order: venue_mod.OrderInf
     if venue.market_type == "spot" and order.fee_known:
         fee_base = order.fee_base
         held = venue.net_from_fee(order.filled, fee_base)  # type: ignore[attr-defined]
-    entry_price = order.average or trade.entry_price
-    entry_fee_quote = order.fee_quote  # from the order response only: no extra read between the fill and the protective stop (a Futures entry fee is read at close, in _finalize)
+    # What is recorded NOW is provisional and costs no extra exchange call: the response's average (or the signal price) and the response's commission. The protective stop is placed next, with no read of the trade history
+    # in front of it (docs/safety/fee_capture.md). The entry price is then replaced by the volume weighted price of the exchange's own fills of this order (`_record_entry_fill`), still in this cycle.
+    signal_price = trade.entry_price  # the trade row holds the SIGNAL price until this record
+    entry_price = order.average if order.average and order.average > 0 else signal_price
     moved = _cas(
         session,
         trade,
@@ -378,14 +436,70 @@ async def _after_entry(ctx: LiveContext, trade: Trade, order: venue_mod.OrderInf
         entry_price=entry_price,
         quantity=held,
         entry_fee_base=fee_base,
-        entry_fee_quote=entry_fee_quote,
+        entry_fee_quote=order.fee_quote,
         attention_reason=None,
     )
     if not moved and trade.status not in (TRADE_PROTECTING, TRADE_OPEN):
         return trade
     if trade.status == TRADE_OPEN:
         return trade
-    return await _protect_or_emergency(ctx, trade, risk_text=risk_text, announce_entry=True)
+    trade = await _protect_or_emergency(ctx, trade, risk_text=risk_text, announce_entry=False)
+    if trade.status == TRADE_OPEN and trade.protection_status == PROTECTION_PROTECTED:
+        await _record_entry_fill(ctx, trade, order, signal_price=signal_price)  # after the stop rests, before the customer is told the entry price
+        await _announce_entry(ctx, trade, risk_text)
+    return trade
+
+
+async def _announce_entry(ctx: LiveContext, trade: Trade, risk_text: str) -> None:
+    await _notify(
+        ctx,
+        f"[{_mode_tag(ctx)}] Entered {trade.side.upper()} {_pair(ctx, trade)}\n"
+        f"Entry: {trade.entry_price:.4f}  Qty: {trade.quantity:.6f}  Stop: {trade.stop_loss_price:.4f} "
+        f"(resting at Binance)\n{risk_text}".rstrip() + (f"\nStrategy: {trade.strategy_id}" if trade.strategy_id and trade.strategy_id != EMA_STRATEGY_ID else ""),
+    )
+
+
+_ENTRY_CORRECTED: set[str] = set()  # trades whose entry price was read back from the exchange's fills in this process (so the close does not read it again); a restart empties it, and a close then reads it once
+
+
+async def _record_entry_fill(ctx: LiveContext, trade: Trade, order: venue_mod.OrderInfo, *, signal_price: float | None = None) -> None:
+    """Replace the provisional entry price by the exchange's own (see `_entry_fill`) and record the commission from the same fills. No resting stop is touched: `stop_loss_price` and `initial_stop_price` keep
+    the prices that rest at Binance, so R (the entry's distance to the initial stop) becomes the distance really taken. Never raises into the trade lifecycle."""
+    try:
+        fill = await _entry_fill(ctx, trade, order, signal_price=signal_price)
+        fields: dict = {"entry_price": fill.price}
+        if fill.fee_quote is not None:
+            fields["entry_fee_quote"] = fill.fee_quote
+        if fill.fee_asset:
+            fields.update(fee_asset=fill.fee_asset, fee_asset_amount=fill.fee_asset_amount)
+        if _cas(ctx.session, trade, (TRADE_OPEN,), TRADE_OPEN, **fields):
+            _remember_corrected(trade)
+    except Exception as exc:  # noqa: BLE001 - a record of what the entry cost must never stop trade management
+        _safe_log("warning", "trade %s: the entry price could not be recorded from the fills (%s)", str(_safe_get(trade, "id", "?"))[:8], type(exc).__name__)
+
+
+async def _entry_fill_for_close(ctx: LiveContext, trade: Trade) -> EntryFill | None:
+    """At the close: the entry price from the exchange's fills when this process has not recorded it from them yet. Only the fills count here (the response and the signal price are what the row already holds)."""
+    tid = str(_safe_get(trade, "id", "?"))
+    order_id = _safe_get(trade, "entry_order_id", None)
+    if tid in _ENTRY_CORRECTED or not order_id:
+        return None
+    try:
+        from types import SimpleNamespace
+
+        fill = await _entry_fill(ctx, trade, SimpleNamespace(order_id=order_id, filled=_safe_get(trade, "quantity", 0.0) or 0.0, average=None, fee_quote=None))
+    except Exception:  # noqa: BLE001
+        return None
+    if fill.source != "fills":
+        return None
+    _remember_corrected(trade)
+    return fill
+
+
+def _remember_corrected(trade: Trade) -> None:
+    if len(_ENTRY_CORRECTED) > 2000:
+        _ENTRY_CORRECTED.clear()
+    _ENTRY_CORRECTED.add(str(_safe_get(trade, "id", "?")))
 
 
 # --- protection ---------------------------------------------------------------------
@@ -815,15 +929,28 @@ async def _finalize(ctx: LiveContext, trade: Trade, *, reason: str, fallback_pri
         exit_price, qty = fallback_price, trade.quantity
         exit_fee_quote = None  # a price assumed from the fallback has no fills behind it, so no fee is claimed
     other = {a: v for a, v in (getattr(ctx.venue, "fee_other_total", None) or {}).items() if v > 0}
-    if other:
-        extra["fee_asset"] = next(iter(other)) if len(other) == 1 else "MIXED"
-        extra["fee_asset_amount"] = sum(other.values()) if len(other) == 1 else None
+    stored_asset, stored_amount = _safe_get(trade, "fee_asset", None), _safe_get(trade, "fee_asset_amount", None)
+    entry_share_reread = ctx.venue.market_type == "futures" and trade.entry_fee_quote is None  # in that case the reads above already included the entry fills
+    mixed = False
+    if stored_asset and not entry_share_reread:  # the entry's own unvalued commission, recorded when the entry filled, joins the exit's
+        if stored_asset == "MIXED" or stored_amount is None:
+            mixed = True
+        else:
+            other[stored_asset] = other.get(stored_asset, 0.0) + stored_amount
+    if other or mixed:
+        single = len(other) == 1 and not mixed
+        extra["fee_asset"] = next(iter(other)) if single else "MIXED"
+        extra["fee_asset_amount"] = sum(other.values()) if single else None
     funding = await read_funding(ctx, trade)  # a failed read leaves NULL (unknown); it can never keep the trade open
     if funding is not None:
         extra["funding_quote"] = funding
         extra["funding_read_at"] = ctx.now
     await _ensure_loaded(ctx, trade)  # a rollback during the reads above must not stop the close from being recorded
-    pnl = _pnl(trade.side, trade.entry_price, exit_price, qty)
+    entry_fill = await _entry_fill_for_close(ctx, trade)  # a trade whose entry was not read back in this process (a restart, or an emergency close right after the entry): the entry price is read once here
+    entry_for_pnl = trade.entry_price
+    if entry_fill is not None:
+        entry_for_pnl = extra["entry_price"] = entry_fill.price
+    pnl = _pnl(trade.side, entry_for_pnl, exit_price, qty)
     # The close is the one write that must not be lost to a brief lock: only the LOCAL write is retried (at most two more times); no exchange call is repeated.
     moved = await _db_retry(
         ctx.session,
@@ -1080,6 +1207,26 @@ def _note_move_failure(trade_id: str, now: datetime) -> int:
     return count
 
 
+_DIAG_CLASS = re.compile(r"error_class=(\w+)")
+_DIAG_CODE = re.compile(r"code=(-?\d+|None)")
+
+
+def stop_move_line(trade_id: str, old: float, new: float, ok: bool, *, reason: str, kind: str | None = None, exc: BaseException | None = None) -> str:
+    """The one journal line every attempted stop move writes, so a review can count them: the trade (first 8 characters), the old and the new stop, success or failure, and for a failure the error class and the
+    Binance code of the LAST refusal (a move that tried closePosition and then reduceOnly reports the second). Nothing else of the exception is written: no message, no request, no key."""
+    base = f"stop_move trade={str(trade_id)[:8]} old={old:.8g} new={new:.8g} result={'success' if ok else 'failure'} reason={reason}"
+    if ok:
+        return base + f" kind={kind or '-'}"
+    cls, code = type(exc).__name__ if exc is not None else "-", "None"
+    diag = getattr(exc, "protection_diag", None)
+    if isinstance(diag, str) and _DIAG_CLASS.findall(diag):
+        cls, code = _DIAG_CLASS.findall(diag)[0], (_DIAG_CODE.findall(diag) or ["None"])[0]  # the diag starts with the final attempt (reduceOnly) and appends the first (closePosition)
+    elif exc is not None:
+        info = venue_mod.exchange_error_info(exc)
+        cls, code = info["error_class"], str(info["code"])
+    return base + f" error_class={cls} code={code}"
+
+
 async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_price: float, reason: str = "trailing_stop", allow_same_level: bool = False) -> str:
     """Move a live trade's protective stop to `new_stop` (docs/safety/live_donchian.md). It only ever moves in the FAVOURABLE direction (up for a long, down for a short) and stays on the losing side
     of the current price. The position is never without a stop: the NEW stop is placed first and read back resting, only then does the trade record it, and only then is the OLD one cancelled. If
@@ -1114,6 +1261,7 @@ async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_
     account_id = _safe_account_id(ctx)
     alert_pair = _safe_get(trade, "pair", None) or _safe_get(ctx.account, "pair", "-")
     alert_trade_id = _safe_get(trade, "id", "?")
+    old_stop_value = _safe_get(trade, "stop_loss_price", 0.0)
     if reason == "profit_lock":
         alert_text = (
             f"[{_mode_tag(ctx)}] Could not move the stop on {_pair(ctx, trade)} to the profit-lock level {stop:.4f}. Your existing stop-loss at {trade.stop_loss_price:.4f} is still in place. "
@@ -1136,6 +1284,7 @@ async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_
         if verified is None or not verified.is_resting:
             raise RuntimeError("the new protective order is not resting")
     except Exception as exc:  # noqa: BLE001 - whatever went wrong, the old stop stays
+        _safe_log("warning", "%s", stop_move_line(move_key, old_stop_value, stop, False, reason=reason, exc=exc))
         failures = _note_move_failure(move_key, ctx.now)
         _safe_log(
             "warning",
@@ -1150,17 +1299,20 @@ async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_
         if protection_guard.should_alert(account_id, alert_pair, f"trail_failed:{alert_trade_id}", now=ctx.now, repeat_hours=6.0):
             await _notify(ctx, alert_text)
         return "kept"
+    old_stop_price = old_stop_value
     moved = _cas(
         session, trade, (TRADE_OPEN,), TRADE_OPEN,
         stop_loss_price=stop, protection_attempt=old_attempt + 1, protective_order_id=verified.order_id, protective_kind=verified.kind,
         protective_limit_price=verified.limit_price, protection_verified_at=ctx.now,
     )
     if not moved:
+        _safe_log("warning", "%s", stop_move_line(move_key, old_stop_price, stop, False, reason=reason, exc=RuntimeError("the trade changed state during the move")))
         try:
             await venue.cancel_by_client_id(new_cid, conditional=True)
         except Exception:  # noqa: BLE001
             pass
         return "busy"
+    _safe_log("info", "%s", stop_move_line(move_key, old_stop_price, stop, True, reason=reason, kind=verified.kind))
     try:
         await venue.cancel_protection(kind=old_kind, client_id=old_cid)  # reads the final state of the old stop
     except Exception as exc:  # noqa: BLE001 - two stops resting is safe; the leftover is cleared when the trade closes

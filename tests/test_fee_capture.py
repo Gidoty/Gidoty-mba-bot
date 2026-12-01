@@ -100,7 +100,8 @@ def test_a_futures_entry_and_exit_take_the_fee_from_the_account_trade_records(db
     run_cycle(aid, st)
     t = the_trade(aid)
     assert t.status == "open"
-    assert t.entry_fee_quote is None  # not read while the trade is being protected; captured at close
+    entry_fills = [f for f in client.fills if f["side"] == "buy"]
+    assert entry_fills and t.entry_fee_quote == pytest.approx(sum(f["fee"]["cost"] for f in entry_fills))  # read from the entry order's own fills once the stop rests (never before it)
     client._ohlcv, client.price = BEARISH_OHLCV, BEAR_PRICE
     run_cycle(aid, st)
     t = the_trade(aid)
@@ -116,6 +117,7 @@ def test_a_failing_fee_read_never_changes_the_lifecycle(db, monkeypatch):
         raise RuntimeError("trade history unavailable")
 
     monkeypatch.setattr(venue_mod.Venue, "fills_fee_quote", boom)
+    monkeypatch.setattr(venue_mod.Venue, "order_fills", boom)  # the entry's own fills cannot be read either
     st = make_settings(max_notional_multiplier=100.0, protection_precheck_mode="off")
     client = futures_client()
     install(monkeypatch, client)
@@ -207,7 +209,8 @@ def test_no_trade_history_read_happens_before_the_protective_stop_on_a_futures_e
     assert len(orders) >= 2, client.calls  # the entry and the protective stop
     stop = next(i for i in orders[1:] if "stopLossPrice" in client.calls[i][6])  # the protective stop carries stopLossPrice
     assert "fetch_my_trades" not in names[: stop + 1]
-    assert "fetch_my_trades" not in names  # and none at all while the trade is open
+    reads = [i for i, n in enumerate(names) if n == "fetch_my_trades"]
+    assert len(reads) == 1 and reads[0] > stop  # the entry price and commission are read ONCE from the entry order's fills, after the stop rests
 
 
 def test_the_exit_paths_do_not_read_trade_history_either(db, monkeypatch):
