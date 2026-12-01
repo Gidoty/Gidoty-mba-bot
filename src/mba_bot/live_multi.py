@@ -17,13 +17,52 @@ def _ok(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
-def slot_cap(configured, *, switch_on: bool) -> int:
-    """How many live trades an account may hold: 1 unless the switch is on; then its own setting clamped to 1..HARD_MAX (empty, bad or non-integer data is 1)."""
+def slot_cap(configured, *, switch_on: bool, default: int = 1) -> int:
+    """How many live trades an account may hold: 1 unless the switch is on; then its own setting clamped to 1..HARD_MAX. An EMPTY setting (None) takes `default` (the bot-wide LIVE_DEFAULT_SLOTS, clamped the same
+    way); bad or non-integer data is 1."""
     if not switch_on:
         return 1
+    if configured is None:
+        configured = default
     if isinstance(configured, bool) or not isinstance(configured, int):
         return 1
     return max(1, min(HARD_MAX, configured))
+
+
+def default_slots(settings) -> int:
+    """The bot-wide default number of live slots (LIVE_DEFAULT_SLOTS, 1 to HARD_MAX; 1 for anything else)."""
+    value = getattr(settings, "live_default_slots", 1)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 1
+    return max(1, min(HARD_MAX, value))
+
+
+def slots_for(account, settings, *, switch_on: bool | None = None) -> int:
+    """THE one place the number of live slots of an account is decided; every reader uses it. The account's own `live_slots` wins; when it is empty the bot-wide default applies, except for an account on Auto
+    Select, which trades one pair at a time and so keeps one slot (the same rule for every account). With the switch off (LIVE_MULTI_POSITION) it is 1. `switch_on` overrides the setting where the caller
+    has already established it (the API, which only calls this once the switch is known to be on)."""
+    return proposed_slots(getattr(account, "live_slots", None), getattr(account, "pair_selection_mode", "manual"), settings, switch_on=switch_on)
+
+
+def proposed_slots(configured, selection_mode, settings, *, switch_on: bool | None = None) -> int:
+    """slots_for for a setting that is not saved yet (the API checks what a request WOULD give): `configured` is the slot value (None = empty), `selection_mode` the pair selection it goes with."""
+    on = settings.live_multi_position if switch_on is None else switch_on
+    if configured is None and selection_mode == "auto":
+        return 1
+    return slot_cap(configured, switch_on=on, default=default_slots(settings))
+
+
+def open_risk_cap_pct(settings_cap_pct, account_risk_pct, slots) -> float:
+    """The cap on the sum of open risk across an account's live trades, in percent of its trading capital: max(LIVE_TOTAL_RISK_CAP_PCT, the account's own risk x the slots it may hold), never above 100; the same
+    shape as multi_trade.open_risk_cap. 0 (or less) in the setting keeps meaning "no percent cap" and stays 0. Bad inputs fall back to the configured value."""
+    from .multi_trade import open_risk_cap
+
+    return open_risk_cap(settings_cap_pct, account_risk_pct, slots)
+
+
+def account_open_risk_cap_pct(account, settings) -> float:
+    """open_risk_cap_pct for this account under the bot's settings."""
+    return open_risk_cap_pct(settings.live_total_risk_cap_pct, getattr(account, "risk_pct", None), slots_for(account, settings))
 
 
 def trade_risk(trade) -> float:

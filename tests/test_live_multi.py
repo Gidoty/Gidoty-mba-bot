@@ -147,11 +147,13 @@ def test_three_slots_fill_three_pairs_and_no_more(db, monkeypatch):
 
 
 def test_the_open_risk_across_trades_is_capped_by_percent_of_capital(db, monkeypatch):
-    settings = multi_settings(live_total_risk_cap_pct=0.75)  # a second 0.5% trade would take the open risk to 1.0%
+    settings = multi_settings(live_total_risk_cap_pct=0.75)  # the cap is max(0.75, the account's risk x its slots)
     client = rig(monkeypatch, settings)
-    aid = multi_account(settings, slots=3, risk=0.5)
+    aid = multi_account(settings, slots=3, risk=2.0)  # the first trade risks 2 percent of capital
     run_cycle(aid, settings)
     orders_after_first = sum(len(f.orders) for f in client._fakes.values())
+    with session_scope() as s:
+        s.get(TradingAccount, aid).risk_pct = 0.5  # the customer lowers the setting: the cap is now max(0.75, 0.5 x 3) = 1.5 percent, below what the open trade already risks
     run_cycle(aid, settings)
     assert live_pairs_of(aid) == ["BTC/USDT"] and "live_total_open_risk_cap" in decisions()
     assert sum(len(f.orders) for f in client._fakes.values()) == orders_after_first  # the refused entry sent no order

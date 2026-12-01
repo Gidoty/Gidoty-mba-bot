@@ -59,6 +59,40 @@ def test_a_candle_from_before_the_entry_is_never_counted_but_the_forming_candle_
     assert profit_trough.trough_from_candles("short", entry, opened, [cd(1000, 99.0, 90.0)], 95.0, None) == 100.0
 
 
+def test_a_stored_trough_that_is_better_than_the_entry_is_never_kept_better_than_the_entry():
+    """When the entry price is replaced by the real fill (entry_price from the exchange's fills), a trough stored earlier can sit on the BETTER side of the new entry: above it for a long, below it for a short. The
+    result must still never be better than the entry, whatever the candles and the live price say."""
+    opened = 1000
+    # a long: entry 100, stored trough 103 (above the entry), later candles and price only above the entry too
+    assert profit_trough.trough_from_candles("long", 100.0, opened, [cd(1000, 130.0, 105.0)], 120.0, 103.0) == 100.0
+    assert profit_trough.trough_from_candles("long", 100.0, opened, [], None, 103.0) == 100.0                     # nothing else to read: the entry price
+    assert profit_trough.trough_from_candles("long", 100.0, opened, [cd(1000, 130.0, 95.0)], None, 103.0) == 95.0  # a real fall below the entry still counts
+    # a short: entry 100, stored trough 97 (below the entry)
+    assert profit_trough.trough_from_candles("short", 100.0, opened, [cd(1000, 95.0, 80.0)], 90.0, 97.0) == 100.0
+    assert profit_trough.trough_from_candles("short", 100.0, opened, [], None, 97.0) == 100.0
+    assert profit_trough.trough_from_candles("short", 100.0, opened, [cd(1000, 105.0, 80.0)], None, 97.0) == 105.0
+    # the stored value on the worse side of the entry is kept (it is a real worst price)
+    assert profit_trough.trough_from_candles("long", 100.0, opened, [cd(1000, 130.0, 105.0)], None, 92.0) == 92.0
+    assert profit_trough.trough_from_candles("short", 100.0, opened, [cd(1000, 95.0, 80.0)], None, 108.0) == 108.0
+
+
+def test_a_trade_whose_entry_moved_to_the_fill_never_has_a_trough_better_than_the_new_entry(db):
+    from helpers_live import make_settings, new_account
+
+    now = datetime.now(U)
+    aid = new_account(make_settings(), market_type="futures", email="trough-fill@x.com")
+    ms = lambda h: int((now - timedelta(hours=h)).timestamp() * 1000)  # noqa: E731
+    with session_scope() as s:
+        long_t = Trade(account_id=aid, side="long", is_paper=False, entry_price=100.0, quantity=1.0, stop_loss_price=90.0, initial_stop_price=90.0, status="open", opened_at=now - timedelta(hours=3), pair="BTC/USDT", trough_price=103.0, live_slot=0)
+        short_t = Trade(account_id=aid, side="short", is_paper=False, entry_price=100.0, quantity=1.0, stop_loss_price=110.0, initial_stop_price=110.0, status="open", opened_at=now - timedelta(hours=3), pair="ETH/USDT", trough_price=97.0, live_slot=1)
+        s.add_all([long_t, short_t])
+        s.flush()
+        now_ms = int(now.timestamp() * 1000)
+        trader._track_peak(s, long_t, [cd(ms(1), 130.0, 106.0)], 120.0, now_ms=now_ms)
+        trader._track_peak(s, short_t, [cd(ms(1), 94.0, 80.0)], 90.0, now_ms=now_ms)
+        assert long_t.trough_price == 100.0 and short_t.trough_price == 100.0   # moved back to the entry, never above (long) or below (short) it
+
+
 # ---------------------------------------------------------------------------------------------- live, the fake exchange: a long
 def test_a_live_long_records_the_trough_and_a_recovery_never_raises_it(db, monkeypatch):
     client, settings, aid, base = live(monkeypatch)            # a long, entry 90

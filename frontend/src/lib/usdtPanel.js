@@ -11,6 +11,7 @@ export const SENT_LABEL = "I have made the payment";
 export const GO_TO_BOT_LABEL = "Go to the bot";
 export const SUPPORT_LABEL = "Contact support";
 export const REDIRECT_SECONDS = 5; // after a confirmed payment the page moves to the bot by itself after this long
+export const WAITING_HINT = `Already sent it? Press "${SENT_LABEL}" and we check with the payment provider now.`; // under the waiting text, only while the check button shows: the stage changes only when the provider tells us
 export const NEW_INVOICE_NOTE = "Only create a new invoice if you have not sent anything to this one.";
 export const NOT_RECEIVED_TEXT = "We have not received your payment yet. A transfer can take a few minutes to appear. Press the button again in a minute.";
 export const RESUME_HOURS = 24;
@@ -84,7 +85,7 @@ export function panelView(status) {
   if (!inv) return null;
   const reference = inv.reference;
   const canCheck = Boolean(status.check_available);
-  const base = { showSent: false, showGoToBot: false, showSupport: false, newInvoiceNote: null, stage: inv.stage, reference, assetBox: BOX_STAGES.includes(inv.stage) ? assetBox(inv) : null, headline: "", detail: null, showNewInvoice: false, showReference: false, terminal: false };
+  const base = { hint: null, showSent: false, showGoToBot: false, showSupport: false, newInvoiceNote: null, stage: inv.stage, reference, assetBox: BOX_STAGES.includes(inv.stage) ? assetBox(inv) : null, headline: "", detail: null, showNewInvoice: false, showReference: false, terminal: false };
   if (inv.stage === "confirmed") return { ...base, headline: "Payment successful", detail: "Your payment is confirmed and your subscription is active. We are taking you to the bot now.", terminal: true, showGoToBot: true };
   if (inv.stage === "wrong_coin") {
     return { ...base, headline: "Wrong coin or network", detail: `We received a payment in a different coin or network. It was not credited automatically. Contact support and quote reference ${reference}.` };
@@ -105,7 +106,7 @@ export function panelView(status) {
     case "expired":
       return { ...base, headline: EXPIRED_TITLE, detail: "Do not send a payment to it. Create a new invoice.", showNewInvoice: true, showSent: canCheck };
     default: // waiting
-      return { ...base, headline: "Waiting for your transfer", detail: "Send the payment from your wallet.", showSent: canCheck, showNewInvoice: true, newInvoiceNote: NEW_INVOICE_NOTE };
+      return { ...base, headline: "Waiting for your transfer", detail: "Send the payment from your wallet.", hint: canCheck ? WAITING_HINT : null, showSent: canCheck, showNewInvoice: true, newInvoiceNote: NEW_INVOICE_NOTE };
   }
 }
 

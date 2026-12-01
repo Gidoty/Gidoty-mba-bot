@@ -105,6 +105,7 @@ export default function UsdtPanel({ invoiceUrl, onNewInvoice, newInvoiceBusy = f
     <section aria-label="USDT payment" className="rounded-ctl border border-line bg-surface p-4">
       <h3 className="text-sm font-semibold text-fg">{view.headline}</h3>
       {view.detail && <p className="mt-1 text-sm text-muted">{view.detail}</p>}
+      {view.hint && <p className="mt-1 text-sm text-muted">{view.hint}</p>}
       {view.showReference && (
         <p className="mt-2 text-sm text-fg">
           Reference for support: <span className="select-all break-all font-mono">{view.reference}</span>

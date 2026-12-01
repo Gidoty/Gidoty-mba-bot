@@ -199,11 +199,11 @@ def _to_account_out(account: TradingAccount, *, has_paid: bool, db: Session, set
         **_daily_limit_fields(account, db=db, settings=settings),
         **_pair_skip_fields(account, db=db, settings=settings),
         reports_available=bool(settings.reporting_v2) if settings else False,
-        live_slots=live_multi.slot_cap(account.live_slots, switch_on=True) if (settings and settings.live_multi_position) else 1,
+        live_slots=live_multi.slots_for(account, settings, switch_on=True) if (settings and settings.live_multi_position) else 1,
         live_multi_available=bool(settings.live_multi_position) if settings else False,
         live_pair_count=len(live_multi.live_pairs(account)),
         live_pair_list=[p for p in (account.pair_list or "").split(",") if p.strip()] if (settings and settings.live_multi_position) else None,
-        live_open_risk_cap_pct=settings.live_total_risk_cap_pct if (settings and settings.live_multi_position) else None,
+        live_open_risk_cap_pct=live_multi.account_open_risk_cap_pct(account, settings) if (settings and settings.live_multi_position) else None,
         demo_available=bool(settings.demo_runner) if settings else False,
         demo_has_keys=account.demo_credential is not None,
         demo_enabled_at=account.demo_enabled_at,
@@ -226,7 +226,7 @@ def _pair_list_problem(body: AccountUpdateRequest, account: TradingAccount, db: 
         return 409, "choosing extra pairs is not available on this service"
     pairs = body.pair_list or []
     mode = body.pair_selection_mode or account.pair_selection_mode
-    slots = live_multi.slot_cap(body.live_slots if body.live_slots is not None else account.live_slots, switch_on=True)
+    slots = live_multi.proposed_slots(body.live_slots if body.live_slots is not None else account.live_slots, mode, settings, switch_on=True)
     market = body.market_type or account.market_type
     primary = body.pair or account.pair
     capital = body.allocated_capital if body.allocated_capital is not None else account.allocated_capital
@@ -537,7 +537,7 @@ def _advice(customer: Customer, db: Session, settings: Settings, body: AdviceReq
     facts = setup_advice.Facts(
         switch_multi=settings.live_multi_position, risk_pct_max=settings.risk_pct_max, max_notional_multiplier=settings.max_notional_multiplier,
         futures_max_leverage=settings.futures_max_leverage, live_total_risk_cap_pct=settings.live_total_risk_cap_pct, donchian_risk_pct=settings.donchian_risk_pct,
-        rsi_risk_pct=settings.rsi_mr_risk_pct, rsi_live=settings.live_rsi_mr, donchian_live=settings.live_donchian, strategies_enabled=bot_strategies(settings), daily_limit_now=r.amount,
+        rsi_risk_pct=settings.rsi_mr_risk_pct, rsi_live=settings.live_rsi_mr, donchian_live=settings.live_donchian, strategies_enabled=bot_strategies(settings), default_slots=live_multi.default_slots(settings), daily_limit_now=r.amount,
         reference_value=daily_limit.reference_value(account, db),
         acks_on_file={t: has_current_acceptance(db, customer_id=customer.id, document_type=t, version=risk_limits.ACK_VERSION) for t in (risk_limits.ACK_HIGH, risk_limits.ACK_VERY_HIGH)},
         pair_min_notional={k: v.min_notional for k, v in cached_pairs.items() if v.listed and v.min_notional is not None},

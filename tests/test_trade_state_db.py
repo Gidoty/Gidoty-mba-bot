@@ -35,6 +35,13 @@ NEW_COLUMNS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _logging_restored(keep_logging):
+    """The migration tests in this file run alembic, whose env.py calls logging.config.fileConfig: it disables every logger that already exists and replaces the root handlers. Without this, every test that runs
+    after this file in the same process (for example tests/test_nowpayments.py, which reads caplog) finds its loggers disabled and caplog empty. tests/conftest.py's keep_logging puts the state back."""
+    yield
+
+
 def _alembic(monkeypatch, db_path) -> Config:
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path}")
     return Config(str(ROOT / "alembic.ini"))

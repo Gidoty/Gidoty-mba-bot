@@ -256,9 +256,9 @@ def evaluate(session: Session, account, settings: Settings, *, signal, is_paper:
         max_positions = settings.max_open_positions
         if not is_paper and settings.live_multi_position:
             # LIVE_MULTI_POSITION: the account's own slots (1 to 3) are the positions it may hold; with the switch off the live account keeps the one slot and MAX_OPEN_POSITIONS exactly as before.
-            from .live_multi import slot_cap as live_slot_cap
+            from .live_multi import slots_for as live_slots_for
 
-            slots = max_positions = live_slot_cap(getattr(account, "live_slots", None), switch_on=True)
+            slots = max_positions = live_slots_for(account, settings, switch_on=True)
         h = portfolio_hit(open_positions=n_open, open_risk_pct=open_risk, new_risk_pct=new_risk,
                           max_positions=max_positions, max_total_risk_pct=open_risk_cap(settings.max_total_risk_pct, account.risk_pct, slots))
         if h:
