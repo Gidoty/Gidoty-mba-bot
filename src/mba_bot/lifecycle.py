@@ -373,7 +373,7 @@ async def _entry_fill(ctx: LiveContext, trade: Trade, order: venue_mod.OrderInfo
             except Exception as exc:  # noqa: BLE001 - a failed read is a missing read
                 _safe_log("warning", "trade %s: the entry fills could not be read (%s)", tid, type(exc).__name__)
                 got = None
-            if got is not None and got["qty"] >= order.filled * 0.999 and got["price"] > 0:
+            if got is not None and order.filled - got["qty"] <= order.filled / 1000 and got["price"] > 0:
                 fills = got
                 break
             if n + 1 < ENTRY_FILL_READS:
@@ -1261,6 +1261,7 @@ async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_
     account_id = _safe_account_id(ctx)
     alert_pair = _safe_get(trade, "pair", None) or _safe_get(ctx.account, "pair", "-")
     alert_trade_id = _safe_get(trade, "id", "?")
+    old_stop_value = _safe_get(trade, "stop_loss_price", 0.0)
     if reason == "profit_lock":
         alert_text = (
             f"[{_mode_tag(ctx)}] Could not move the stop on {_pair(ctx, trade)} to the profit-lock level {stop:.4f}. Your existing stop-loss at {trade.stop_loss_price:.4f} is still in place. "
@@ -1283,7 +1284,7 @@ async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_
         if verified is None or not verified.is_resting:
             raise RuntimeError("the new protective order is not resting")
     except Exception as exc:  # noqa: BLE001 - whatever went wrong, the old stop stays
-        _safe_log("warning", "%s", stop_move_line(move_key, trade.stop_loss_price, stop, False, reason=reason, exc=exc))
+        _safe_log("warning", "%s", stop_move_line(move_key, old_stop_value, stop, False, reason=reason, exc=exc))
         failures = _note_move_failure(move_key, ctx.now)
         _safe_log(
             "warning",
@@ -1298,7 +1299,7 @@ async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_
         if protection_guard.should_alert(account_id, alert_pair, f"trail_failed:{alert_trade_id}", now=ctx.now, repeat_hours=6.0):
             await _notify(ctx, alert_text)
         return "kept"
-    old_stop_price = trade.stop_loss_price
+    old_stop_price = old_stop_value
     moved = _cas(
         session, trade, (TRADE_OPEN,), TRADE_OPEN,
         stop_loss_price=stop, protection_attempt=old_attempt + 1, protective_order_id=verified.order_id, protective_kind=verified.kind,
