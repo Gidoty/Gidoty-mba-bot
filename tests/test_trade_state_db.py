@@ -27,7 +27,7 @@ KILL_SWITCH_REVISION = "e5b9c2d7f1a4"  # the kill switch tables
 SUBSCRIPTION_REVISION = "f6c3a9d1b8e2"  # subscription billing tables (Stage 0), on top of the kill switch
 TOKENS_REVISION = "a7d4e1c9b3f5"  # subscription_tokens (Stage 1)
 NOTICES_REVISION = "b8e5f2a0c4d6"  # billing_notices (customer reminders)
-LATEST_HEAD = "c5e8a2f4b7d1"  # head now also includes trading_accounts.live_slot and the per-slot live trade index (B7), on top of trades.initial_stop_price b7f3d5a9c2e4 (B5b)
+LATEST_HEAD = "f6c1d8a3b9e2"  # head now also includes trading_accounts.live_slot and the per-slot live trade index (B7), on top of trades.initial_stop_price b7f3d5a9c2e4 (B5b)
 PROTECTIVE_REVISION = "b3f1c9a2d7e4"
 NEW_COLUMNS = {
     "pair", "entry_order_id", "exit_order_id", "protective_order_id", "protective_kind", "protective_limit_price",

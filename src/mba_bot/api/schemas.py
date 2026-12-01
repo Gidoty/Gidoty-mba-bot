@@ -527,12 +527,20 @@ class OpenTradeOut(BaseModel):
     side: str
     status: str
     is_paper: bool
+    is_demo: bool = False  # a DEMO trade (the demo runner): the page keeps paper, demo and live trades apart
     strategy_id: str  # a null column is shown as ema_cross_atr_v1
     entry_price: float
     quantity: float
     stop_loss_price: float
+    initial_stop_price: float | None = None  # the stop the trade was opened with (null on older rows): the distance from the entry to it is 1 R
     opened_at: datetime
     protected: bool | None = None
+
+
+class PositionPricesOut(BaseModel):
+    """The latest public price of each pair that has an open trade, for GET /api/account/positions/prices. A pair whose price could not be read is null."""
+
+    prices: dict[str, float | None]
 
 
 class OpenTradesOut(BaseModel):

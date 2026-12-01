@@ -47,6 +47,7 @@ from ..schemas import (
     EnableLiveTradingRequest,
     LiveBypassRequest,
     OpenTradesOut,
+    PositionPricesOut,
     OpenTradeOut,
     PositionOut,
     StartBotRequest,
@@ -986,13 +987,53 @@ def get_positions(customer: Customer = Depends(require_legal_acceptance), db: Se
         open_count=len(rows),
         trades=[
             OpenTradeOut(
-                id=t.id, pair=t.pair or account.pair, side=t.side, status=t.status, is_paper=t.is_paper, strategy_id=strategy_of(t),
-                entry_price=t.entry_price, quantity=t.quantity, stop_loss_price=t.stop_loss_price, opened_at=t.opened_at,
+                id=t.id, pair=t.pair or account.pair, side=t.side, status=t.status, is_paper=t.is_paper, is_demo=bool(t.is_demo), strategy_id=strategy_of(t),
+                entry_price=t.entry_price, quantity=t.quantity, stop_loss_price=t.stop_loss_price, initial_stop_price=t.initial_stop_price, opened_at=t.opened_at,
                 protected=None if t.is_paper else t.protection_status == PROTECTION_PROTECTED,
             )
             for t in rows
         ],
     )
+
+
+_PRICE_TTL_SECONDS = 10.0
+_PRICE_CACHE: dict[tuple[str, str], tuple[float, float]] = {}  # (market type, symbol) -> (price, taken at): one public ticker call per symbol per 10 seconds for every customer, in this process's memory
+
+
+@router.get("/positions/prices", response_model=PositionPricesOut)
+async def get_position_prices(customer: Customer = Depends(require_legal_acceptance), db: Session = Depends(get_db)) -> PositionPricesOut:
+    """The latest public price of each pair the account has an open trade on, so the Positions page can show the price move and the result of EVERY open trade (GET /position describes only the oldest one). Read only: public
+    market data with no key, one ticker call per symbol, shared by all customers for 10 seconds. A price that cannot be read is null, never an error."""
+    account = _require_account(customer)
+    pairs = sorted({t.pair or account.pair for t in list_open_trades(db, account.id)})
+    prices: dict[str, float | None] = {p: None for p in pairs}
+    now = time.monotonic()
+    missing = []
+    for p in pairs:
+        sym = exchange.exchange_symbol(p, account.market_type)
+        hit = _PRICE_CACHE.get((account.market_type, sym))
+        if hit is not None and now - hit[1] < _PRICE_TTL_SECONDS:
+            prices[p] = hit[0]
+        else:
+            missing.append((p, sym))
+    if missing:
+        try:
+            client = exchange.build_exchange_client(exchange="binance", market_type=account.market_type, api_key="", api_secret="", sandbox=False)
+            try:
+                for p, sym in missing:
+                    try:
+                        ticker = await client.fetch_ticker(sym)
+                        last = ticker.get("last") or ticker.get("close")
+                        if last and last > 0:
+                            prices[p] = float(last)
+                            _PRICE_CACHE[(account.market_type, sym)] = (float(last), now)
+                    except Exception:  # noqa: BLE001 - one pair failing leaves that price empty
+                        pass
+            finally:
+                await client.close()
+        except Exception:  # noqa: BLE001 - the page still shows the positions without a live price
+            pass
+    return PositionPricesOut(prices=prices)
 
 
 @router.post("/credentials/test", response_model=CredentialTestOut)
