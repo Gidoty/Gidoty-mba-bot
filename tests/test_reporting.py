@@ -99,18 +99,24 @@ def test_the_daily_summary_keeps_the_modes_apart_and_says_net_only_with_every_fe
     assert "net" not in partial and "before fees, fees known for 1 of 2" in partial  # one missing fee: the word net is not used
 
 
-def _closed_today_trades(aid):
-    now = datetime.now(timezone.utc)
+# The clock is passed in, never read: a test that builds its trades from datetime.now() and asserts on the UTC calendar day fails in the first minutes after 00:00 UTC (the trades closed "5 minutes ago" are on
+# yesterday's date). Three fixed instants: just before midnight, just after it, and midday.
+SUMMARY_INSTANTS = [datetime(2026, 11, 30, 23, 58, tzinfo=timezone.utc), datetime(2026, 12, 1, 0, 1, tzinfo=timezone.utc), datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)]
+
+
+def _closed_today_trades(aid, now):
+    """Two trades opened two hours before `now` and closed 30 seconds before it, so they are closed on the same UTC day as `now` at every instant, including 00:01 (five minutes before 00:01 would be yesterday)."""
     with session_scope() as s:
         for pnl, fee in ((2.0, 0.1), (-1.0, 0.1)):
             s.add(Trade(account_id=aid, side="long", is_paper=False, entry_price=100.0, quantity=1.0, stop_loss_price=95.0, status="closed", pair="BTC/USDT", exit_price=100.0 + pnl, pnl=pnl,
-                        entry_fee_quote=fee, exit_fee_quote=fee, opened_at=now - timedelta(hours=2), closed_at=now - timedelta(minutes=5), close_reason="x"))
+                        entry_fee_quote=fee, exit_fee_quote=fee, opened_at=now - timedelta(hours=2), closed_at=now - timedelta(seconds=30), close_reason="x"))
 
 
-def test_the_telegram_summary_is_the_old_text_with_the_switch_off_and_the_new_one_with_it_on(db):
+@pytest.mark.parametrize("now", SUMMARY_INSTANTS, ids=lambda d: d.strftime("%H%M"))
+def test_the_telegram_summary_is_the_old_text_with_the_switch_off_and_the_new_one_with_it_on(db, now):
     aid = new_account(make_settings(), email="sum@example.com")
-    _closed_today_trades(aid)
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    _closed_today_trades(aid, now)
+    today = now.strftime("%Y-%m-%d")
     for on in (False, True):
         with session_scope() as s:
             s.get(TradingAccount, aid).last_pnl_summary_date = None
@@ -118,7 +124,7 @@ def test_the_telegram_summary_is_the_old_text_with_the_switch_off_and_the_new_on
 
         async def go():
             with session_scope() as s:
-                await trader._maybe_send_daily_summary(s, s.get(TradingAccount, aid), n, now=datetime.now(timezone.utc), settings=make_settings(reporting_v2=on))
+                await trader._maybe_send_daily_summary(s, s.get(TradingAccount, aid), n, now=now, settings=make_settings(reporting_v2=on))
 
         asyncio.run(go())
         text = n.texts[-1]
