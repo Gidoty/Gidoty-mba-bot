@@ -421,3 +421,29 @@ def test_the_check_applies_a_partially_paid_payment_of_exactly_the_price_once_an
         billing_router._check_limiter = SlidingWindowLimiter(clock=Clock())
         check(c)
         assert sub_row(cid) == end                      # no second period
+
+
+@pytest.mark.parametrize("mode", ["observe", "enforce"])
+def test_a_payment_of_9_97_held_by_the_depeg_floor_shows_no_shortfall_in_the_check_answer_or_the_status_route(app, fake, tg, mode):
+    """9.97 is above the grant minimum (9.95), so it is never short. It is held only because the invoice's own rate values the coin below 98 percent of the price (10 x 9.97 / 10.5 = 9.495). The check answer
+    (observe mode builds it from the judge's value through short_from_value; enforce mode from the stored invoice) and the status route must say underpaid with NO shortfall. Fails if the comparison in
+    crypto_status.short_from_value or short_usd goes back to the price."""
+    with app(NOWPAYMENTS_IPN_MODE=mode) as c:
+        cid = customer(c, f"floor-{mode}@example.com")
+        ref = f"mbacrypto_floor_{mode}"
+        issue(cid, ref)
+        with session_scope() as s:
+            s.query(BillingPayment).filter_by(reference=ref).one().provider_payment_id = "8800"
+        fake.payments["8800"] = record(ref, "partially_paid", pid=8800, pay_amount=10.5, actually_paid=9.97)
+        body = check(c, reference=ref).json()
+        assert body["stage"] == "underpaid" and body["short_usd"] is None, body
+        if mode == "enforce":
+            assert bp_state(ref)[0] == "underpaid" and not entitled(cid)
+            inv = status(c)["invoice"]
+            assert inv["stage"] == "underpaid" and inv["short_usd"] is None
+            from mba_bot.db import session_scope as _ss
+
+            with _ss() as s:
+                ev = s.query(PaymentEvent).filter_by(reference=ref).one()
+                assert ev.outcome == "underpaid" and ev.amount == 997        # the amount sent, in cents, above the grant minimum of 995
+        assert not entitled(cid)

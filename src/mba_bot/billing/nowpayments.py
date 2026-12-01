@@ -62,7 +62,7 @@ SEEN_PREFIX = "seen:"  # outcome of a payment event written for a not-yet-final 
 TRANSFER_OUTCOMES = frozenset({"seen:confirming", "seen:confirmed", "seen:sending", "underpaid", "applied"})  # the payment was SEEN on the network (not merely created)
 SETTLED_STATUSES = ("paid", "refunded")  # an invoice in one of these states is done: a late pending notice for it writes nothing
 RATE_BELOW_FLOOR = "rate_below_floor"  # verdict reason: enough coins were sent, but the invoice's own rate values them below rate_floor_usd (a depegged stablecoin): held, never granted automatically
-GRANT_FRACTION = Decimal("0.995")  # owner decision, 1 Dec 2026: NOWPayments adds about 0.076 USDT to an invoice and the owner accepts that cost, so 99.5 percent of the price is enough to grant (9.95 at a 10.00 price)
+GRANT_FRACTION = Decimal("0.995")  # owner decision, 1 Dec 2026: the invoice asks slightly more than the price in coins (10.00706448 and 10.00715 USDT seen on live invoices for USD 10), NOWPayments takes its own fee from what it credits the owner, and the owner accepts that cost and grants from 99.5 percent of the price (9.95 at a 10.00 price)
 RATE_FLOOR_FRACTION = Decimal("0.98")  # the depeg floor: 98 percent of the invoice's price_amount
 
 
@@ -306,8 +306,8 @@ def judge(p: Payment, bp: BillingPayment, settings: Settings) -> Verdict:
 
 def amount_verdict(p: Payment, price: Decimal, *, label: str) -> Verdict:
     """THE AMOUNT RULE (owner decisions of 30 Nov and 1 Dec 2026): access is granted when what the customer SENT (`actually_paid`, before NOWPayments takes its fee, counted at face value: 1 USDT = 1 USD) is at least
-    `grant_minimum_usd(price)`, 99.5 percent of the price (9.95 at a 10.00 price). Customers are told to pay at least the price; NOWPayments adds about 0.076 USDT to an invoice and the owner accepts that cost, so a
-    customer who sent the amount the page showed, less a rounding, is not refused. More than the price grants ONE period (the extra is not credited to later months, the overpaid flag is set above 5 percent); less than the
+    `grant_minimum_usd(price)`, 99.5 percent of the price (9.95 at a 10.00 price). Customers are told to pay at least the price. The invoice asks slightly more than the price in coins (10.00706448 and 10.00715 USDT
+    seen on live invoices for USD 10) and NOWPayments takes its own fee from what it credits the owner; the owner accepts that cost, so a customer who sent the amount shown, less a rounding, is not refused. More than the price grants ONE period (the extra is not credited to later months, the overpaid flag is set above 5 percent); less than the
     minimum never grants. The invoice's own `pay_amount` is NOT the threshold. NOWPayments' fee is never taken from the customer's credit. There is no tolerance setting.
 
     Safety floor: if the invoice's own rate says the coin is worth much less than USD 1 (price x actually_paid / pay_amount below `rate_floor_usd`, 98 percent of the price_amount), nothing is granted automatically

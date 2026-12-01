@@ -1,6 +1,5 @@
 """The amount rule for a crypto payment (owner decisions of 30 Nov and 1 Dec 2026): access is granted when what the customer SENT (actually_paid, before NOWPayments' fee, at face value: 1 USDT = 1 USD) is at least
-99.5 percent of the price (grant_minimum_usd: 9.95 at a 10.00 price). Customers are told to pay at least the price; NOWPayments adds about 0.076 USDT to an invoice (the page asked 10.076 for a USD 10 invoice) and the owner
-accepts that cost. The invoice's own pay_amount is not the threshold. The rule is the same for status finished and partially_paid (NOWPayments labels a payment partially_paid whenever actually_paid is below pay_amount).
+99.5 percent of the price (grant_minimum_usd: 9.95 at a 10.00 price). Customers are told to pay at least the price. The invoice asks slightly more than the price in coins (10.00706448 and 10.00715 USDT were seen on live invoices for USD 10), NOWPayments takes its own fee from what it credits the owner, and the owner accepts that cost and decided to grant from 99.5 percent of the price. The invoice's own pay_amount is not the threshold. The rule is the same for status finished and partially_paid (NOWPayments labels a payment partially_paid whenever actually_paid is below pay_amount).
 
 PROVES (fake NOWPayments, scratch SQLite): 9.95 grants and 9.949999 does not; 10.00, 10.076 and 10.00706448 grant, for both statuses; 12 and 25 grant ONE period and flag the overpayment; 9.94 is underpaid with the right
 event; 9.95 of 10.076 does not trip the depeg floor (98 percent of price_amount, value 9.875) while a coin worth less does; the invoice, price, asset and parent checks still come first; a later finished notice (same
@@ -14,8 +13,8 @@ from test_security_hardening import make_app  # noqa: F401
 from mba_bot.billing import nowpayments as npay
 from mba_bot.models import PaymentEvent
 
-ASKED = 10.00706448  # what NOWPayments asked for a USD 10 invoice in the first live run
-PAGE = 10.076  # what the payment page asked for a USD 10 invoice in the second
+ASKED = 10.00706448  # what a live invoice asked for a USD 10 price (10.00715 was also seen)
+PAGE = 10.076  # an illustrative, larger ask (not observed on a live invoice): it tests the depeg floor with a bigger gap between pay_amount and the price
 
 
 def alerts(tg, code):
@@ -168,7 +167,7 @@ def test_the_grant_minimum_is_one_helper_with_no_setting():
 
 
 @pytest.mark.parametrize("status", ["partially_paid", "finished"])
-def test_ten_sent_of_a_page_asking_10_076_grants_and_the_floor_is_not_tripped(app, fake, tg, status):
+def test_ten_sent_of_an_invoice_asking_10_076_grants_and_the_floor_is_not_tripped(app, fake, tg, status):
     with app() as c:
         cid = customer(c)
         r = pay(c, fake, cid, status=status, pay_amount=PAGE, actually_paid=10.00)
@@ -177,7 +176,7 @@ def test_ten_sent_of_a_page_asking_10_076_grants_and_the_floor_is_not_tripped(ap
 
 
 @pytest.mark.parametrize("status", ["partially_paid", "finished"])
-def test_9_95_of_a_page_asking_10_076_grants_and_is_worth_9_875_at_the_rate(app, fake, tg, status):
+def test_9_95_of_an_invoice_asking_10_076_grants_and_is_worth_9_875_at_the_rate(app, fake, tg, status):
     with app() as c:
         cid = customer(c)
         r = pay(c, fake, cid, status=status, pay_amount=PAGE, actually_paid=9.95)   # value 10 x 9.95 / 10.076 = 9.875, above the floor of 9.80
