@@ -167,3 +167,56 @@ def test_the_screens_report_the_same_cap_and_slots_the_bot_enforces():
     assert "slots_pairs" not in ids   # three slots from the default and three pairs: nothing to warn about
     acct2 = dataclasses.replace(f, default_slots=1)
     assert "slots_capital" not in {n["id"] for n in sa.advise(acct, acct2)}   # one slot: no second-trade notes
+
+
+# ------------------------------------------------------------------------------------------------ the portfolio guard reads the slot count through live_multi.slots_for
+def _portfolio_refusal(aid, settings):
+    """Whether strategy_guards.evaluate (the portfolio and open-risk guard path, a LIVE entry) refuses one more trade for this account right now."""
+    from datetime import datetime, timezone
+
+    from mba_bot import strategy_guards as g
+    from mba_bot.strategy_guard_rules import R_PORTFOLIO_CAP
+
+    sig = SimpleNamespace(gap_atr=None, atr_pct=None)
+    with session_scope() as s:
+        hits = g.evaluate(s, s.get(TradingAccount, aid), settings, signal=sig, is_paper=False, now=datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc), pair="NEW/USDT")
+    return [h for h in hits if h.code == R_PORTFOLIO_CAP]
+
+
+def _add_open_live_trade(aid, i):
+    from mba_bot.models import Trade
+
+    with session_scope() as s:
+        s.add(Trade(account_id=aid, side="long", is_paper=False, entry_price=100.0, quantity=1.0, stop_loss_price=95.0, status="open", pair=f"P{i}/USDT", live_slot=i, protection_status="protected"))
+
+
+def _refusals_by_open_count(aid, settings, upto):
+    """Ask the guard before each trade is added: {open trades: refused?} for 0..upto open trades."""
+    out = {}
+    for n_open in range(upto + 1):
+        out[n_open] = bool(_portfolio_refusal(aid, settings))
+        _add_open_live_trade(aid, n_open)
+    return out
+
+
+def test_with_default_slots_3_and_an_empty_live_slots_the_guard_allows_three_trades_and_refuses_the_fourth(db):
+    """The guard must read the slot count through live_multi.slots_for, so an empty live_slots falls back to LIVE_DEFAULT_SLOTS (3 here). A line that read only account.live_slots would give one slot and refuse
+    the second trade. 0.5 percent risk keeps the open-risk cap out of the way (4 x 0.5 = 2.0, within MAX_TOTAL_RISK_PCT)."""
+    st = make_settings(live_multi_position=True, live_default_slots=3)
+    aid = account(st, slots=None, risk=0.5)
+    with session_scope() as s:
+        assert s.get(TradingAccount, aid).live_slots is None
+    assert _refusals_by_open_count(aid, st, 3) == {0: False, 1: False, 2: False, 3: True}   # with 0, 1 and 2 open trades another passes; with 3 open the fourth is refused
+
+
+def test_with_the_default_of_one_slot_and_an_empty_live_slots_the_second_trade_is_refused(db):
+    st = make_settings(live_multi_position=True)   # LIVE_DEFAULT_SLOTS stays at its default, 1
+    assert st.live_default_slots == 1
+    aid = account(st, slots=None, risk=0.5)
+    assert _refusals_by_open_count(aid, st, 1) == {0: False, 1: True}
+
+
+def test_an_accounts_own_live_slots_still_wins_over_the_default_in_the_guard(db):
+    st = make_settings(live_multi_position=True, live_default_slots=3)
+    aid = account(st, slots=2, risk=0.5)
+    assert _refusals_by_open_count(aid, st, 2) == {0: False, 1: False, 2: True}
