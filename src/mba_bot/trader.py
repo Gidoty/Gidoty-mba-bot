@@ -2478,6 +2478,28 @@ async def _manage_live_trade(session, account, client, trade: Trade, settings, n
     return trade, ctx
 
 
+def _recovery_client(account: TradingAccount, settings: Settings, trades: list[Trade], *, is_demo: bool):
+    """The exchange client for ONE environment's trades in a recovery pass, or None (after ONE log line) when that environment's own credential is missing or cannot be decrypted.
+    A demo trade uses the demo credential and a sandbox client (proven by exchange.assert_routing to route to the demo system only); a live trade uses the live credential and a production client, exactly as before.
+    The other environment's credential is never tried. No key, secret or key material is ever logged."""
+    env = "demo" if is_demo else "live"
+    if not is_demo:
+        api_key, api_secret = _resolve_credentials(account, settings, is_paper=False)  # unchanged: a live decrypt failure still raises into the cycle's own guard, as it always did
+        if api_key is None:
+            logger.warning("account %s: live trade but no usable credentials, cannot reconcile", account.id)
+            return None
+        return exchange.build_exchange_client(exchange="binance", market_type=account.market_type, api_key=api_key, api_secret=api_secret, sandbox=False)
+    try:
+        api_key, api_secret = _resolve_credentials(account, settings, is_paper=False, is_demo=True)
+        reason = "no demo credential is on file" if api_key is None else None
+    except Exception:  # noqa: BLE001 - nothing about the key is logged, only that it could not be read
+        api_key, api_secret, reason = None, None, "the demo credential could not be decrypted"
+    if reason:
+        logger.warning("account %s: recovery skipped for %s trade(s) %s: %s (the live credential is never used for a demo trade)", account.id, env, ",".join(str(t.id)[:8] for t in trades), reason)
+        return None
+    return exchange.build_exchange_client(exchange="binance", market_type=account.market_type, api_key=api_key, api_secret=api_secret, sandbox=True)
+
+
 async def reconcile_account(
     session: Session,
     account: TradingAccount,
@@ -2493,29 +2515,35 @@ async def reconcile_account(
     process_account. With `current_price` (the fast stop-limit watch) the
     protection-health check also runs: if the price has gone through a
     resting stop-limit's executable limit, the lifecycle cancels it,
-    confirms, and market-closes the remainder."""
+    confirms, and market-closes the remainder.
+
+    The environment is decided PER TRADE (trades.is_demo): a demo trade is handled with the demo credential on a sandbox client, a live trade with the live credential on a production client, and a trade is
+    never handled with the other environment's client."""
     live_trades = [t for t in list_open_trades(session, account.id) if not t.is_paper]
     if current_price is not None and pair is not None:
         live_trades = [t for t in live_trades if (t.pair or account.pair) == pair]  # the fast watch's price belongs to one pair
     if not live_trades:
         return
     now = datetime.now(timezone.utc)
-    api_key, api_secret = _resolve_credentials(account, settings, is_paper=False)
-    if api_key is None:
-        logger.warning("account %s: live trade but no usable credentials, cannot reconcile", account.id)
+    for is_demo in (False, True):  # live first, as before; a demo group (if any) gets its own client
+        group = [t for t in live_trades if bool(t.is_demo) == is_demo]
+        if group:
+            await _reconcile_environment(session, account, settings, notifier, group, is_demo=is_demo, current_price=current_price, now=now)
+
+
+async def _reconcile_environment(session, account, settings, notifier, trades: list[Trade], *, is_demo: bool, current_price, now) -> None:
+    client = _recovery_client(account, settings, trades, is_demo=is_demo)
+    if client is None:
         return
-    client = exchange.build_exchange_client(
-        exchange="binance", market_type=account.market_type, api_key=api_key, api_secret=api_secret, sandbox=False
-    )
     try:
         # Risk-reducing management of an existing position: allowed even with a
         # withdrawal-capable key (it is flagged and the customer alerted once),
-        # because this path's venue cannot place an entry.
-        if await exchange.has_withdrawal_permission(client):
+        # because this path's venue cannot place an entry. (A demo key is not a real key: no withdrawal check, as in the main path.)
+        if not is_demo and await exchange.has_withdrawal_permission(client):
             await _flag_withdrawal_block(session, account, notifier, now=now)
         # Normally one trade. A live account is capped at one in code, but if more than one non-terminal live trade exists
         # (a manual database change, a lowered cap) every one of them is reconciled: none is skipped, none is orphaned.
-        for trade in live_trades:
+        for trade in trades:
             trade, ctx = await _manage_live_trade(session, account, client, trade, settings, notifier, now=now)
             if current_price is not None:
                 await lifecycle.monitor_trade(ctx, trade, crossover_exit=False, current_price=current_price)
@@ -2524,8 +2552,9 @@ async def reconcile_account(
 
 
 async def check_targets_account(session: Session, account: TradingAccount, settings: Settings, notifier: Notifier) -> None:
-    """The recovery loop's pass for an account whose healthy open trade owns an exchange-held target, or whose target trade closed in the last few minutes (exchange_target.py). A healthy trade costs ONE open-orders call and
-    ONE position read; a closed one costs ONE open-orders call; anything off goes to the full reconcile. Never places an entry; takes no trade the account does not already have."""
+    """The recovery loop's pass for an account whose healthy open trade owns an exchange-held target, or whose target trade closed in the last few minutes (exchange_target.py). A healthy trade costs ONE open-orders
+    ONE position read; a closed one costs ONE open-orders call; anything off goes to the full reconcile. Never places an entry; takes no trade the account does not already have.
+    Each trade is handled in ITS OWN environment (trades.is_demo): a demo trade only ever meets the demo credential and a sandbox client, a live trade the live ones."""
     from datetime import timedelta
 
     now = datetime.now(timezone.utc)
@@ -2536,20 +2565,24 @@ async def check_targets_account(session: Session, account: TradingAccount, setti
             select(Trade).where(Trade.account_id == account.id, Trade.status == TRADE_CLOSED, Trade.is_paper.is_(False), Trade.target_price.is_not(None), Trade.closed_at >= since)
         ).all()
     )
-    # A pair is swept only when NO open live trade of the account is on it, whether that trade owns a target or not: a new trade on the same pair (no plan, setting off) must never meet the sweep.
-    open_pairs = {(t.pair or account.pair) for t in list_open_trades(session, account.id) if not t.is_paper}
-    closed = [t for t in closed if (t.pair or account.pair) not in open_pairs]
-    if not open_trades and not closed:
+    for is_demo in (False, True):  # live first, as before; a demo group (if any) gets its own client
+        group_open = [t for t in open_trades if bool(t.is_demo) == is_demo]
+        # A pair is swept only when NO open trade of this account and environment is on it, whether that trade owns a target or not: a new trade on the same pair (no plan, setting off) must never meet the sweep.
+        open_pairs = {(t.pair or account.pair) for t in list_open_trades(session, account.id) if not t.is_paper and bool(t.is_demo) == is_demo}
+        group_closed = [t for t in closed if bool(t.is_demo) == is_demo and (t.pair or account.pair) not in open_pairs]
+        if group_open or group_closed:
+            await _check_targets_environment(session, account, settings, notifier, group_open, group_closed, is_demo=is_demo, now=now)
+
+
+async def _check_targets_environment(session, account, settings, notifier, open_trades: list[Trade], closed: list[Trade], *, is_demo: bool, now) -> None:
+    client = _recovery_client(account, settings, open_trades + closed, is_demo=is_demo)
+    if client is None:
         return
-    api_key, api_secret = _resolve_credentials(account, settings, is_paper=False)
-    if api_key is None:
-        return
-    client = exchange.build_exchange_client(exchange="binance", market_type=account.market_type, api_key=api_key, api_secret=api_secret, sandbox=False)
     try:
         for trade in open_trades:
             if trade.status == TRADE_OPEN and trade.protection_status == PROTECTION_PROTECTED:
                 venue = build_venue(client, market_type=account.market_type, pair=trade.pair or account.pair, spot_stop_limit_buffer_pct=settings.spot_stop_limit_buffer_pct)
-                ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=bool(trade.is_demo))
+                ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=is_demo)
                 try:
                     await venue.prepare(managing=True)
                 except (exchange.UnsupportedAccountMode, exchange.UnsupportedSymbol, ProtectionUnavailable):
@@ -2560,7 +2593,7 @@ async def check_targets_account(session: Session, account: TradingAccount, setti
                 await _manage_live_trade(session, account, client, trade, settings, notifier, now=now)
         for trade in closed:
             venue = build_venue(client, market_type=account.market_type, pair=trade.pair or account.pair, spot_stop_limit_buffer_pct=settings.spot_stop_limit_buffer_pct)
-            ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=bool(trade.is_demo))
+            ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=is_demo)
             try:
                 await venue.prepare(managing=True)
             except (exchange.UnsupportedAccountMode, exchange.UnsupportedSymbol, ProtectionUnavailable):

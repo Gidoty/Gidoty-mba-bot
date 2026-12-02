@@ -169,9 +169,8 @@ def target_mismatches(order: venue_mod.ConditionalOrder, trade: Trade, tick: flo
     if order.side is not None and order.side != closing_side(trade):
         bad.append("wrong_side")
     if order.close_position is False:
-        bad.append("not_close_position")
-    if order.reduce_only is True:
-        bad.append("reduce_only")
+        bad.append("not_close_position")  # a quantity-based order (closePosition false, with or without reduceOnly) is NOT the planned target
+    # reduceOnly says nothing about a closePosition order: Binance reports reduceOnly=true on closePosition orders the bot sent without it (seen on demo, finished orders). It is not compared.
     if order.trigger_price is not None and trade.target_price is not None and abs(order.trigger_price - trade.target_price) > tick * 1.0001:
         bad.append("wrong_trigger")
     if order.working_type is not None and order.working_type != WORKING_TYPE:
