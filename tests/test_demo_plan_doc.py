@@ -1,0 +1,52 @@
+"""The demo plan (docs/safety/exchange_take_profit_demo_plan.md) says what the owner must do. These checks keep its run sheet and tables from drifting back to what was wrong.
+
+PROVES: the run sheet no longer tells the owner to create a virtual environment or pip install, and names the bot's own interpreter, read-only; step 0b says a SMALLER --near fires sooner; the stop rule for `break` names 90 seconds and Ctrl+C;
+every checklist row (section 4) and every measurement row (section 5) names the loop that does it; the main-loop finding (section 0a) and the EMA-entry instructions are present.
+DOES NOT PROVE: that any sentence in the plan is true of Binance."""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+PLAN = (Path(__file__).resolve().parent.parent / "docs" / "safety" / "exchange_take_profit_demo_plan.md").read_text()
+
+
+def section(start: str, end: str) -> str:
+    return PLAN[PLAN.index(start):PLAN.index(end)]
+
+
+def rows(text: str, prefix: str) -> list[list[str]]:
+    return [[c.strip() for c in ln.strip().strip("|").split(" | ")] for ln in text.splitlines() if re.match(rf"^\| {prefix}\.\d+ \| ", ln)]
+
+
+def test_the_run_sheet_has_no_venv_or_pip_instruction_and_uses_the_bots_own_interpreter_read_only():
+    sheet = section("## 6. Run sheet", "Results table to paste back whole")
+    assert "pip install" not in sheet.replace("Do NOT run `python -m venv` or `pip install`", "")
+    assert not re.search(r"^\d+\. `python -m venv", sheet, re.M)
+    assert "/opt/mba-bot/.venv/bin/python" in sheet and "PYTHONDONTWRITEBYTECODE=1" in sheet and "3.11" in sheet and "outside" in sheet
+    assert "isolated_demo.py:50-52" in sheet and "check_exchange_target_states.py:41-44" in sheet
+
+
+def test_step_0b_says_that_a_smaller_near_fires_sooner():
+    sheet = section("## 6. Run sheet", "Results table to paste back whole")
+    assert "A SMALLER `--near` fires sooner" in sheet and "every 20 seconds" in sheet
+    assert not re.search(r"larger `--near` fires sooner", sheet, re.I)
+
+
+def test_the_break_stop_rule_names_90_seconds_and_ctrl_c_first():
+    rule = section("Stop rule for `break`", "## 5. Measurements")
+    assert "after 90 seconds" in rule and rule.index("Ctrl+C") < rule.index("`status`") < rule.index("`cleanup`") and "no stop rests" in rule
+
+
+def test_every_checklist_and_measurement_row_names_the_loop_that_does_it():
+    checklist = rows(section("## 4. Checklist", "## 5. Measurements"), "4")
+    assert [r[0] for r in checklist] == [f"4.{i}" for i in range(12)]
+    assert all(len(r) == 4 and r[2] for r in checklist)
+    assert "main loop" in checklist[0][2]
+    measurements = rows(section("## 5. Measurements", "## 6. Run sheet"), "5")
+    assert [r[0] for r in measurements] == ["5.1", "5.2", "5.3", "5.4"] and all(len(r) == 4 and r[2] for r in measurements)
+
+
+def test_the_main_loop_finding_and_the_ema_entry_instructions_are_in_the_plan():
+    assert "## 0a. The main loop did not process the demo account" in PLAN and "trader.py:96-98" in PLAN and "notification channel not linked yet" in PLAN
+    assert "### An entry the bot opens by itself (EMA signal)" in PLAN and "run `cleanup`" in PLAN

@@ -7,7 +7,7 @@ after a conditional order fires and Binance removes the other closePosition orde
 
     export DEMO_API_KEY=...        # a Binance Futures DEMO key, typed or pasted by you in your own shell
     export DEMO_API_SECRET=...
-    python ops/testnet/check_exchange_target_states.py [--symbol BNB/USDT] [--out report.txt]
+    python ops/testnet/check_exchange_target_states.py [--symbol BNB/USDT] [--out report.txt] [--near 0.0004] [--wait 180] [--case target|stop|both]
 
 Same safety as check_exchange_take_profit.py: the keys are read ONLY from those two environment variables, never from arguments or files, never printed, logged or written to the report. The client comes from the bot's own
 `exchange.build_exchange_client(..., sandbox=True)`, which proves from the effective URL table that it routes ONLY to Binance Demo Trading. It refuses to start unless the symbol is flat with NO open order (plain or
@@ -48,6 +48,42 @@ from check_exchange_take_profit import KEY_VAR, SECRET_VAR, Report, Unexpected, 
 FILLED_STATES = ("filled", "triggered")
 
 
+async def read_mark(client, symbol: str) -> tuple[float | None, str]:
+    """The mark price from the exchange (ccxt `fetch_mark_price`, a read-only public call; the bot itself never makes it). Never raises: (None, why) when it cannot be read, so the check carries on on the last price alone."""
+    try:
+        t = await client.fetch_mark_price(symbol)
+        raw = t.get("markPrice") if isinstance(t, dict) else None
+        if raw is None and isinstance(t, dict) and isinstance(t.get("info"), dict):
+            raw = t["info"].get("markPrice")
+        v = float(raw)
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError("not a price")
+        return v, str(v)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"unreadable ({type(exc).__name__})"
+
+
+def stop_basis(last: float, mark: float | None, *, side: str = "long") -> tuple[float, str]:
+    """The price the STOP trigger is placed relative to. The stop's workingType is MARK_PRICE, so Binance may compare its trigger with the mark price rather than the last price (a hypothesis, NOT verified on demo).
+    For a long the stop goes below the LOWER of mark and last, for a short above the HIGHER, so it is on the safe side of both. The target (CONTRACT_PRICE) keeps the last price. With no mark price: the last price."""
+    if mark is None:
+        return last, "last (the mark price could not be read)"
+    pick = min(last, mark) if side == "long" else max(last, mark)
+    return pick, ("last" if pick == last and last != mark else "mark" if pick == mark and last != mark else "last and mark (equal)")
+
+
+def describe_refusals(seen: list[tuple[float, str, object]]) -> str:
+    """What the refused tries showed, without claiming a cause. `seen` rows are (last price, mark text, code)."""
+    listing = "; ".join(f"try {i}: last {last}, mark {mark}, code {code}" for i, (last, mark, code) in enumerate(seen, 1))
+    lasts = sorted({last for last, _, _ in seen})
+    if len(lasts) == 1:
+        moved = (f"The last price was the same on every try ({lasts[0]}), so the last price did not move between the reads and the orders. The cause is not shown by the last price. "
+                 "Hypothesis, NOT verified: Binance compares a MARK_PRICE stop with the mark price, which can sit below the last price. The mark price read on each try is in the list.")
+    else:
+        moved = f"The last price changed between tries (from {lasts[0]} to {lasts[-1]}); the market may have moved through the trigger."
+    return f"{listing}. {moved}"
+
+
 @dataclass
 class Options:
     near: float = 0.0004  # the firing order rests this far (fraction) from the last price
@@ -55,6 +91,7 @@ class Options:
     fill_wait: float = 180.0
     recenter_every: float = 20.0
     settle: float = 3.0  # seconds after the position is flat before the orders are read
+    cases: tuple = ("target", "stop")  # which cases run; --case stop runs the stop case alone
 
 
 def _jsonable(v):
@@ -97,6 +134,7 @@ def decide_filled(vwap: float | None, target_trigger: float, stop_trigger: float
     return ("target" if dt < ds else "stop"), why
 
 
+CASES = {"target": ("target",), "stop": ("stop",), "both": ("target", "stop")}
 NEAR_MIN, NEAR_MAX = 0.0002, 0.005
 WAIT_MIN, WAIT_MAX = 30.0, 900.0
 MIN_GAP_TICKS = 2  # a trigger is never placed closer than this to the last price: Binance refuses a trigger that is already met (-2021, -4142)
@@ -179,21 +217,25 @@ class Check:
 
         o = self.opts
         tick = self.venue._require_ready().tick
-        seen: list[tuple[float, object]] = []
-        for _ in range(IMMEDIATE_TRIES):
+        seen: list[tuple[float, str, object]] = []
+        for n in range(1, IMMEDIATE_TRIES + 1):
             price = await self.last()  # fresh: read right before this placement
+            mark, mark_text = await read_mark(self.client, self.symbol)  # read on every try, printed next to the last price
             firing = (role == which)
             if role == "target":
-                raw = price * (1 + (o.near if firing else o.far))
-                trig, _, widened = guard_triggers(price, raw, price - 10 * tick, tick)
+                basis, basis_name = price, "last"  # CONTRACT_PRICE: the last traded price
+                raw = basis * (1 + (o.near if firing else o.far))
+                trig, _, widened = guard_triggers(basis, raw, basis - 10 * tick, tick)
                 trig = self.venue.round_target(trig, side="long")
             else:
-                raw = price * (1 - (o.near if firing else o.far))
-                _, trig, widened = guard_triggers(price, price + 10 * tick, raw, tick)
+                basis, basis_name = stop_basis(price, mark, side="long")  # MARK_PRICE stop: below the lower of mark and last
+                raw = basis * (1 - (o.near if firing else o.far))
+                _, trig, widened = guard_triggers(basis, basis + 10 * tick, raw, tick)
                 trig = self.venue.round_stop(trig, side="long")
+            self.report.add(label, "info", f"{role} try {n}: last {price}, mark {mark_text}; trigger {trig} placed relative to {basis_name} {basis}")
             if widened and not self.widened_noted:
                 self.widened_noted = True
-                self.report.add(label, "info", f"a trigger was moved to {MIN_GAP_TICKS} ticks from the last price {price} so Binance cannot refuse it as already met")
+                self.report.add(label, "info", f"a trigger was moved to {MIN_GAP_TICKS} ticks from its reference price {basis} so Binance cannot refuse it as already met")
             if role == "stop":
                 trade.stop_attempt += 1  # a cancelled or refused id is never reused
                 cid = lifecycle.client_id(trade, "stop", trade.stop_attempt)
@@ -210,12 +252,11 @@ class Check:
                 if not is_immediate_refusal(exc):
                     raise
                 self.mine.remove(cid)
-                seen.append((price, venue_mod.exchange_error_info(exc).get("code")))
+                seen.append((price, mark_text, venue_mod.exchange_error_info(exc).get("code")))
                 continue
             return cid, trig
-        listing = "; ".join(f"price {p} code {c}" for p, c in seen)
-        self.report.add(label, "INCONCLUSIVE", f"Binance refused the {role} trigger as already met {IMMEDIATE_TRIES} times in a row, each time from a fresh price ({listing}). The market moved through the trigger between the price read and the order. Run it again, "
-                        "with a larger --near, or when the market is calmer. Nothing is wrong with the design from this.")
+        self.report.add(label, "INCONCLUSIVE", f"Binance refused the {role} trigger as already met {IMMEDIATE_TRIES} times in a row, each time from a fresh price. {describe_refusals(seen)} Run it again with a larger --near, or when the market is calmer. "
+                        "Nothing is wrong with the design from this.")
         raise Unexpected(label)
 
     async def place_pair(self, trade, which: str, label: str) -> tuple[str, str, float, float]:
@@ -349,13 +390,13 @@ async def run_check(client, venue, report: Report, *, confirm=None, sleep=asynci
     chk = Check(client, venue, report, opts or Options(), sleep)
     finished = False
     try:
-        report.add("options", "info", f"--near {chk.opts.near:g} (triggers {chk.opts.near * 100:.3g} percent from the price), --wait {chk.opts.fill_wait:g} s per case")
+        report.add("options", "info", f"--near {chk.opts.near:g} (triggers {chk.opts.near * 100:.3g} percent from the price), --wait {chk.opts.fill_wait:g} s per case, cases: {' and '.join(chk.opts.cases)}")
         await chk.start()
         if confirm is not None and not confirm(chk.symbol, chk.qty):
             report.add("start", "info", "stopped by you before any order")
             return False
-        await chk.run_case("target")
-        await chk.run_case("stop")
+        for which in chk.opts.cases:
+            await chk.run_case(which)
         finished = True
     except Unexpected:
         pass
@@ -407,7 +448,7 @@ async def _main(args) -> int:
 
     print("This checks Binance Futures DEMO TRADING only.")
     try:
-        ok = await run_check(client, venue, report, confirm=confirm, opts=Options(near=args.near, fill_wait=args.wait))
+        ok = await run_check(client, venue, report, confirm=confirm, opts=Options(near=args.near, fill_wait=args.wait, cases=CASES[args.case]))
     finally:
         await client.close()
     print("\n=== RESULTS (no key, no signature, no request) ===")
@@ -424,7 +465,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Binance Futures Demo Trading check of the final order states after a stop or a take-profit fires. Keys come from DEMO_API_KEY and DEMO_API_SECRET only.")
     ap.add_argument("--symbol", default="BNB/USDT", help="pair in the platform's style (default BNB/USDT)")
     ap.add_argument("--out", default=None, help="also write the results table to this file")
-    ap.add_argument("--near", type=float, default=Options.near, help=f"how far the firing order rests from the price, as a fraction ({NEAR_MIN} to {NEAR_MAX}; default {Options.near}). A larger value fires sooner on a quiet market.")
+    ap.add_argument("--near", type=float, default=Options.near, help=f"how far the firing order rests from the price, as a fraction ({NEAR_MIN} to {NEAR_MAX}; default {Options.near}). A SMALLER value fires sooner: the firing trigger is re-placed every {Options.recenter_every:g} s around a fresh price, so the price only has to move that far inside {Options.recenter_every:g} s. A larger value fires later and costs more slippage.")
+    ap.add_argument("--case", choices=tuple(CASES), default="both", help="which case to run: target (the target fires), stop (the stop fires) or both (default)")
     ap.add_argument("--wait", type=float, default=Options.fill_wait, help=f"seconds each case waits for a trigger ({WAIT_MIN:.0f} to {WAIT_MAX:.0f}; default {Options.fill_wait:.0f})")
     args = ap.parse_args(argv)
     problem = validate_options(args.near, args.wait)
