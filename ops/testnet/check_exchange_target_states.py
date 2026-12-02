@@ -120,6 +120,15 @@ def guard_triggers(price: float, target: float, stop: float, tick: float) -> tup
     return t, st, (t != target or st != stop)
 
 
+IMMEDIATE_TRIES = 3  # a trigger Binance refuses as already met (-2021, -4142) is placed again, from a fresh price, this many times in all
+
+
+def is_immediate_refusal(exc: BaseException) -> bool:
+    """True when Binance (or the bot's own fallback after it) refused a trigger because the price had already passed it: code -2021 or -4142, or its text."""
+    text = (str(exc) + " " + str(getattr(exc, "protection_diag", ""))).lower()
+    return type(exc).__name__ == "OrderImmediatelyFillable" or "-2021" in text or "-4142" in text or "immediately trigger" in text
+
+
 def stop_reason(stop_prot) -> str:
     """The stop rule of lifecycle.reconcile_trade (lifecycle.py, the `position == 0` branch): the stop fired when its state is filled or triggered."""
     fired = stop_prot is not None and stop_prot.state in FILLED_STATES
@@ -135,6 +144,7 @@ class Check:
         self.mine: list[str] = []
         self.results: dict[str, dict] = {}
         self.widened_noted = False
+        self.mismatch_free = True
 
     async def last(self) -> float:
         return float((await self.client.fetch_ticker(self.symbol))["last"])
@@ -160,18 +170,57 @@ class Check:
         self.report.add("start", "info", f"flat, one-way mode, no open orders; {self.symbol} at about {price}; minimum position {self.qty}")
         return price
 
-    async def place_pair(self, trade, *, target_trigger: float, stop_trigger: float) -> tuple[str, str, float, float]:
-        """The bot's own stop path (venue.place_protection) and target path (venue.place_take_profit), with the bot's own client ids."""
-        from mba_bot import lifecycle
+    async def place_one(self, trade, role: str, which: str, label: str) -> tuple[str, float]:
+        """ONE trigger (role "stop" or "target"), placed on the correct side of a price read IMMEDIATELY before the call. A refusal as already met (-2021, -4142) re-reads the price and tries again, three tries in all; after that
+        the case is INCONCLUSIVE (the three prices and codes are reported) and the run stops and cleans up. Orders go through the bot's own venue methods with the bot's own client-id format."""
         from mba_bot import exchange_target as et
+        from mba_bot import lifecycle
+        from mba_bot import venue as venue_mod
 
-        stop_cid = lifecycle.client_id(trade, "stop", trade.stop_attempt)
-        tgt_cid = lifecycle.client_id(trade, "target", trade.target_seq)
-        s_trig = self.venue.round_stop(stop_trigger, side="long")
-        t_trig = self.venue.round_target(target_trigger, side="long")
-        self.mine += [stop_cid, tgt_cid]
-        await self.venue.place_protection(side="long", quantity=self.qty, stop_price=s_trig, client_id=stop_cid)
-        await self.venue.place_take_profit(side="long", trigger_price=t_trig, client_id=tgt_cid, working_type=et.WORKING_TYPE)
+        o = self.opts
+        tick = self.venue._require_ready().tick
+        seen: list[tuple[float, object]] = []
+        for _ in range(IMMEDIATE_TRIES):
+            price = await self.last()  # fresh: read right before this placement
+            firing = (role == which)
+            if role == "target":
+                raw = price * (1 + (o.near if firing else o.far))
+                trig, _, widened = guard_triggers(price, raw, price - 10 * tick, tick)
+                trig = self.venue.round_target(trig, side="long")
+            else:
+                raw = price * (1 - (o.near if firing else o.far))
+                _, trig, widened = guard_triggers(price, price + 10 * tick, raw, tick)
+                trig = self.venue.round_stop(trig, side="long")
+            if widened and not self.widened_noted:
+                self.widened_noted = True
+                self.report.add(label, "info", f"a trigger was moved to {MIN_GAP_TICKS} ticks from the last price {price} so Binance cannot refuse it as already met")
+            if role == "stop":
+                trade.stop_attempt += 1  # a cancelled or refused id is never reused
+                cid = lifecycle.client_id(trade, "stop", trade.stop_attempt)
+            else:
+                trade.target_seq += 1
+                cid = lifecycle.client_id(trade, "target", trade.target_seq)
+            self.mine.append(cid)
+            try:
+                if role == "stop":
+                    await self.venue.place_protection(side="long", quantity=self.qty, stop_price=trig, client_id=cid)
+                else:
+                    await self.venue.place_take_profit(side="long", trigger_price=trig, client_id=cid, working_type=et.WORKING_TYPE)
+            except Exception as exc:  # noqa: BLE001
+                if not is_immediate_refusal(exc):
+                    raise
+                self.mine.remove(cid)
+                seen.append((price, venue_mod.exchange_error_info(exc).get("code")))
+                continue
+            return cid, trig
+        listing = "; ".join(f"price {p} code {c}" for p, c in seen)
+        self.report.add(label, "INCONCLUSIVE", f"Binance refused the {role} trigger as already met {IMMEDIATE_TRIES} times in a row, each time from a fresh price ({listing}). The market moved through the trigger between the price read and the order. Run it again, "
+                        "with a larger --near, or when the market is calmer. Nothing is wrong with the design from this.")
+        raise Unexpected(label)
+
+    async def place_pair(self, trade, which: str, label: str) -> tuple[str, str, float, float]:
+        stop_cid, s_trig = await self.place_one(trade, "stop", which, label)
+        tgt_cid, t_trig = await self.place_one(trade, "target", which, label)
         return stop_cid, tgt_cid, s_trig, t_trig
 
     async def cancel_mine(self) -> None:
@@ -198,7 +247,7 @@ class Check:
 
         o = self.opts
         label = f"case {1 if which == 'target' else 2} ({which} fires)"
-        trade = SimpleNamespace(id=str(uuid.uuid4()), side="long", stop_attempt=1, target_seq=1, target_price=None)
+        trade = SimpleNamespace(id=str(uuid.uuid4()), side="long", stop_attempt=0, target_seq=0, target_price=None, stop_loss_price=None)
         await self.client.create_order(self.symbol, "market", "buy", self.qty, None, {"clientOrderId": f"chkst-open-{uuid.uuid4().hex[:12]}"})
         self.opened = True
         if await self.position() <= 0:
@@ -207,32 +256,24 @@ class Check:
         t0 = time.time()
         last_center = -1e9
         placed: tuple[str, str, float, float] | None = None
+        shown = False
         while time.time() - t0 < o.fill_wait:
             if await self.position() == 0:
                 break
             if time.time() - last_center >= o.recenter_every:
                 await self.cancel_mine()
-                trade.stop_attempt += 1  # a cancelled id is never reused
-                trade.target_seq += 1
-                price = await self.last()
-                tick = self.venue._require_ready().tick
-                want_t, want_s = (price * (1 + o.near), price * (1 - o.far)) if which == "target" else (price * (1 + o.far), price * (1 - o.near))
-                want_t, want_s, widened = guard_triggers(price, want_t, want_s, tick)
-                if widened and not self.widened_noted:
-                    self.widened_noted = True
-                    self.report.add(label, "info", f"a trigger was moved to {MIN_GAP_TICKS} ticks from the last price {price} so Binance cannot refuse it as already met")
-                if which == "target":
-                    placed = await self.place_pair(trade, target_trigger=want_t, stop_trigger=want_s)
-                else:
-                    placed = await self.place_pair(trade, target_trigger=want_t, stop_trigger=want_s)
+                placed = await self.place_pair(trade, which, label)
                 trade.target_price = placed[3]
+                trade.stop_loss_price = placed[2]
+                if not shown:
+                    shown = True
+                    await self.show_resting(trade, placed, label, which)
                 last_center = time.time()
             await self.sleep(2.0)
         if await self.position() != 0 or placed is None:
             self.report.add(label, "INCONCLUSIVE", f"neither trigger was reached in {o.fill_wait:.0f} s; run it again. Nothing is wrong with the design from this.")
             raise Unexpected(label)
         stop_cid, tgt_cid, s_trig, t_trig = placed
-        trade.target_seq = int(tgt_cid.rsplit("g", 1)[1])
         await self.sleep(o.settle)
         fills = await self.venue.realized_exit(side="long", since_ms=int(t0 * 1000) - 5000, max_quantity=self.qty)
         vwap = fills[1] if fills else None
@@ -248,7 +289,7 @@ class Check:
         should = "take_profit_market" if filled_which == "target" else "exchange_stop_triggered" if filled_which == "stop" else "(cannot tell)"
         ok = bot_reason == should
         resting = await self._resting_ids()
-        self.results[which] = {"filled": filled_which, "bot_reason": bot_reason, "should": should, "target_state": tgt_prot.state if tgt_prot else None, "stop_state": stop_prot.state if stop_prot else None}
+        self.results[which] = {"filled": filled_which, "bot_reason": bot_reason, "should": should, "mismatch_free": self.mismatch_free, "target_state": tgt_prot.state if tgt_prot else None, "stop_state": stop_prot.state if stop_prot else None}
         self.report.add(f"{label}: which order filled", "info", f"{filled_which}. Decided from: {how}. Entry about {entry_price}.")
         self.report.add(f"{label}: target as the bot reads it", "info", say_protection(tgt_prot))
         self.report.add(f"{label}: stop as the bot reads it", "info", say_protection(stop_prot))
@@ -265,6 +306,38 @@ class Check:
             )
         await self.cancel_mine()
         await self.hand_close(f"c{which}")
+
+    async def show_resting(self, trade, placed, label: str, which: str) -> None:
+        """Right after both orders are placed, before the position closes: the RAW resting orders from fetch_open_orders (nothing cut), what the bot's list_open_conditional_bot_orders makes of them, and what
+        target_mismatches and stop_mismatches say. Binance reports reduceOnly=true on closePosition orders that finished; this shows whether it does so on RESTING ones, and whether the bot would call a healthy order wrong."""
+        from mba_bot import exchange_target as et
+
+        stop_cid, tgt_cid, _, _ = placed
+        tick = self.venue._require_ready().tick
+        rows = await self.client.fetch_open_orders(self.symbol, None, None, {"trigger": True})
+        mine = {str(o.get("clientOrderId")): o for o in rows or [] if isinstance(o, dict) and str(o.get("clientOrderId")) in (stop_cid, tgt_cid)}
+        fields = ("orderType", "type", "side", "closePosition", "reduceOnly", "workingType", "priceProtect", "timeInForce", "triggerPrice", "stopPrice", "algoStatus", "quantity")
+        for role, cid in (("stop", stop_cid), ("target", tgt_cid)):
+            o = mine.get(cid)
+            if o is None:
+                self.report.add(f"{label}: resting {role} (raw)", "FAIL", "not in fetch_open_orders(trigger=True) right after it was placed")
+                continue
+            info = o.get("info") if isinstance(o.get("info"), dict) else {}
+            shown = ", ".join(f"{f}={info.get(f)!r}" for f in fields if f in info)
+            self.report.add(f"{label}: resting {role} (raw)", "info", f"{shown}. Whole raw info: {json.dumps(_jsonable(info), sort_keys=True)}")
+        bot = {c.client_id: c for c in await self.venue.list_open_conditional_bot_orders()}
+        self.mismatch_free = True
+        for role, cid, fn in (("stop", stop_cid, et.stop_mismatches), ("target", tgt_cid, et.target_mismatches)):
+            c = bot.get(cid)
+            if c is None:
+                self.report.add(f"{label}: resting {role} as the bot lists it", "FAIL", "list_open_conditional_bot_orders did not return it")
+                self.mismatch_free = False
+                continue
+            bad = fn(c, trade, tick)
+            self.report.add(f"{label}: resting {role} as the bot lists it", "info", f"order_type={c.order_type} side={c.side} trigger={c.trigger_price} close_position={c.close_position} reduce_only={c.reduce_only} working_type={c.working_type}")
+            self.report.add(f"{label}: {role}_mismatches on the healthy resting order", "PASS" if not bad else "FAIL", f"{bad or 'none'}" + ("" if not bad else ": the bot would call this healthy order wrong and replace it every round"))
+            if bad:
+                self.mismatch_free = False
 
     async def _resting_ids(self) -> list[str]:
         rows = await self.client.fetch_open_orders(self.symbol, None, None, {"trigger": True})
@@ -311,7 +384,7 @@ async def run_check(client, venue, report: Report, *, confirm=None, sleep=asynci
         clean = flat and not left
     except Exception as exc:  # noqa: BLE001
         report.add("final", "UNEXPECTED", f"could not read the final state ({type(exc).__name__}); check the Demo Trading app")
-    agreed = finished and all(r["bot_reason"] == r["should"] for r in chk.results.values())
+    agreed = finished and all(r["bot_reason"] == r["should"] and r.get("mismatch_free", True) for r in chk.results.values())
     return finished and clean and agreed
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 import sys
 from pathlib import Path
 
@@ -217,3 +218,118 @@ def test_with_the_smallest_near_every_placed_trigger_stays_away_from_the_price()
     assert placed
     for trig, price in placed:
         assert abs(trig - price) / price > 0.0001  # never at the price itself
+
+
+# --- fresh prices, retries, and the resting orders ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+def disturb_near_stops(client, times):
+    """For the next `times` stop orders that sit close to the price (None: every one), the market drops through the trigger just before the order reaches the exchange, so Binance refuses it as already met; then it comes back.
+    The bot's own reduceOnly fallback is one more order, so one placement uses two of the `times`."""
+    original = client.create_order
+    state = {"left": times, "refused": 0}
+
+    async def create(symbol, type_, side, amount, price=None, params=None):
+        params = params or {}
+        trig = params.get("stopLossPrice")
+        if trig is not None and abs(trig - client.price) / client.price < 0.001 and (state["left"] is None or state["left"] > 0):
+            before = client.price
+            client.price = trig - 0.5
+            try:
+                return await original(symbol, type_, side, amount, price, params)
+            except Exception:
+                state["refused"] += 1
+                raise
+            finally:
+                client.price = before
+                if state["left"] is not None:
+                    state["left"] -= 1
+        return await original(symbol, type_, side, amount, price, params)
+
+    client.create_order = create
+    return state
+
+
+def test_a_price_that_moves_through_the_stop_trigger_once_is_retried_from_a_fresh_price():
+    client = futures_client(price=100.0)
+    state = disturb_near_stops(client, 2)  # the closePosition attempt and the bot's reduceOnly fallback of the FIRST placement are refused; the market then recovers
+    ok, report = run(client)
+    t = table(report)
+    assert state["refused"] == 2 and ok is True
+    assert t["case 2 (stop fires): the bot's reason logic"][0] == "PASS"
+    assert not any(r == "INCONCLUSIVE" for r, _ in t.values())
+    assert client.position == 0 and not [o for o in client.orders.values() if o["conditional"] and o["status"] == "open"]
+
+
+def test_a_price_that_keeps_moving_is_inconclusive_with_three_prices_and_the_run_is_cleaned_up():
+    client = futures_client(price=100.0)
+    disturb_near_stops(client, None)  # every near stop is refused
+    ok, report = run(client)
+    t = table(report)
+    assert ok is False
+    result, detail = t["case 2 (stop fires)"]
+    assert result == "INCONCLUSIVE" and len(re.findall(r"price [\d.]+ code", detail)) == 3 and "refused the stop trigger as already met 3 times" in detail
+    assert not any(r == "UNEXPECTED" and s != "start" for s, (r, _) in t.items() if s.startswith("ERROR"))
+    assert client.position == 0 and not [o for o in client.orders.values() if o["conditional"] and o["status"] == "open"]
+    assert t["final"][1].startswith("position flat")
+
+
+def test_every_trigger_is_placed_from_a_price_read_right_before_it():
+    client = futures_client(price=100.0)
+    order = []
+    original_ticker, original_create = client.fetch_ticker, client.create_order
+
+    async def ticker(symbol, params=None):
+        order.append("price")
+        return await original_ticker(symbol, params) if params else await original_ticker(symbol)
+
+    async def create(symbol, type_, side, amount, price=None, params=None):
+        if (params or {}).get("closePosition"):
+            order.append("place")
+        return await original_create(symbol, type_, side, amount, price, params)
+
+    client.fetch_ticker, client.create_order = ticker, create
+    run(client)
+    first = order.index("place")
+    assert order[first - 1] == "price"  # a price read directly before the first trigger
+    second = order.index("place", first + 1)
+    assert order[second - 1] == "price"  # and again directly before the second (the stop's and the target's own)
+
+
+def test_the_resting_orders_are_printed_raw_and_checked_with_the_bots_own_comparison():
+    client = futures_client(price=100.0)
+    ok, report = run(client)
+    t = table(report)
+    raw = t["case 1 (target fires): resting target (raw)"][1]
+    assert "closePosition=True" in raw and "reduceOnly=" in raw and "workingType='CONTRACT_PRICE'" in raw and "Whole raw info:" in raw and "(cut)" not in raw
+    assert "close_position=True" in t["case 1 (target fires): resting target as the bot lists it"][1]
+    assert t["case 1 (target fires): target_mismatches on the healthy resting order"][0] == "PASS"
+    assert t["case 1 (target fires): stop_mismatches on the healthy resting order"][0] == "PASS"
+
+
+def test_a_resting_order_reported_with_reduce_only_is_judged_by_the_bots_own_function(monkeypatch):
+    """Binance reports reduceOnly=true on finished closePosition orders. If it does so on resting ones, the row says what the bot's comparison makes of it (FAIL if the comparison calls it wrong)."""
+    from mba_bot import exchange_target as et
+    from mba_bot.venue import ConditionalOrder
+
+    client = futures_client(price=100.0)
+    real_view = client._view
+
+    def view(o):
+        v = real_view(o)
+        if isinstance(v.get("info"), dict) and v["info"].get("closePosition"):
+            v["info"] = {**v["info"], "reduceOnly": True}
+        return v
+
+    monkeypatch.setattr(client, "_view", view)
+    ok, report = run(client)
+    t = table(report)
+    probe = ConditionalOrder(client_id="x", order_type="TAKE_PROFIT_MARKET", side="sell", trigger_price=110.0, close_position=True, reduce_only=True, working_type="CONTRACT_PRICE")
+    expected = "PASS" if not et.target_mismatches(probe, SimpleNamespaceTrade(), 0.01) else "FAIL"
+    assert t["case 1 (target fires): target_mismatches on the healthy resting order"][0] == expected
+    assert ok is (expected == "PASS")
+
+
+class SimpleNamespaceTrade:
+    side = "long"
+    target_price = 110.0

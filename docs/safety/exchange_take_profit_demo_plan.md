@@ -159,6 +159,7 @@ Results table to paste back whole
 |---|---|---|
 | 0 state check, case 1 (target fires): which filled; target and stop state (bot and raw); bot reason | | |
 | 0 state check, case 2 (stop fires): same fields | | |
+| 0 state check, resting orders raw (closePosition, reduceOnly, workingType, priceProtect, timeInForce) and the two mismatch rows | | |
 | 4.1 stop before target | | |
 | 4.2 target placed, read back | | |
 | 4.3 target fill books once | | |
@@ -237,6 +238,18 @@ The check: `ops/testnet/check_exchange_target_states.py` (step 0 of the run shee
 How to read the result:
 - Both cases PASS: Binance reports the fired order as filled or triggered; the current logic labels both closes correctly on demo.
 - A FAIL names the state the fired order reads (canceled, expired, finished, not found). Then the current logic books `externally_closed` for a close the bot itself placed, on demo at least.
+
+### Result so far (owner's third run of the check, BNB/USDT demo, commit 5b0c011)
+
+- Case 1 (the target fires): PASSED. The closing fill was a market order at 0.007 percent below the target trigger, far from the stop trigger. The target read through `venue.get_protection` as `state=triggered` (raw: status `closed`, algoStatus `FINISHED`, actualType `MARKET`, orderType `TAKE_PROFIT_MARKET`, closePosition true). The stop read `state=expired` (raw: status `expired`, algoStatus `EXPIRED`, orderType `STOP_MARKET`, closePosition true, timeInForce `GTE_GTC`): Binance expires the other order itself. The bot's reason logic returned `take_profit_market`, which matched the evidence.
+- Case 2 (the stop fires): NOT yet tested. The run stopped before it: the market passed the near stop trigger between the price read and the order, Binance refused the stop with code -2021, and the script ended with an unexpected error. The script now reads a fresh price right before each trigger and retries (section 9, "What the check prints now").
+- Card T (reason from fills) is NOT needed for the target case on this evidence. It stays a proposal for the stop case, pending the result of case 2.
+- New finding: Binance reports `reduceOnly=true` on both finished closePosition orders, although the bot sends none. If a RESTING closePosition target is reported the same way (not shown yet), the bot's old comparison called every healthy target wrong and replaced it every round. Card S (PR "Card S") removes `reduceOnly` from that comparison; the check now prints the resting orders raw to settle it.
+
+### What the check prints now
+
+Right after both orders are placed (before the position closes), per case: the raw resting orders from `fetch_open_orders` (trigger=True) with orderType, side, closePosition, reduceOnly, workingType, priceProtect, timeInForce and the trigger visible and the whole raw `info` uncut; what `venue.list_open_conditional_bot_orders` returns for them; and what `target_mismatches` and `stop_mismatches` return for each healthy resting order (PASS when empty, FAIL with the list otherwise). A FAIL on a healthy order ends the run as not clean. On a build without the Card S fix, a resting target that Binance reports with reduceOnly=true shows as a FAIL here: that is the evidence the fix is needed.
+Each trigger is placed on the correct side of a price read immediately before its order. A refusal as already met (-2021, -4142) re-reads the price and tries again, three tries in all; after three the case is INCONCLUSIVE (the three prices and codes are printed), and the run cleans up.
 
 Proposed fix if it fails (not implemented in this card; a separate card, "Card T"):
 - In `reason_when_flat` and in the stop branch of `reconcile_trade`, when the position is flat and the fired order's state is not filled or triggered, decide from the closing fill the bot already reads for pricing (`realized_exit`): a closing fill at or beyond the stored `target_price` (long: at or above, short: at or below, within one tick of tolerance) gives `take_profit_market`; a fill at or beyond the stored stop price gives `exchange_stop_triggered`; a fill in between gives `externally_closed` (a hand close). If the raw status shown by the check separates "fired" from "removed", prefer it and use the fill only as the tie-break.
