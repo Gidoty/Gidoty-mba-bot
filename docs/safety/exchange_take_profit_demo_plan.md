@@ -1,0 +1,206 @@
+# Bot-level demo plan: exchange-held take-profit (PR 147)
+
+Status: plan and owner-run tooling only. Nothing here was run by Claude. No trade was placed, no key was read, no bot logic changed.
+Tooling: `ops/testnet/isolated_demo.py` (owner-run), tests in `tests/test_isolated_demo_helper.py` (fake exchange only).
+
+## 0. Owner decision first: the recovery loop skips demo trades
+
+Read from code, then reproduced offline with a throwaway fake-exchange test (not committed):
+
+- `trader.reconcile_account` (trader.py:2503-2508) and `trader.check_targets_account` (trader.py:2544-2547) resolve credentials with `is_paper=False` and build the client with `sandbox=False`. They never look at the demo credential.
+- The main path (`process_account`, trader.py:162 and :177) does handle demo.
+- In an isolated database that holds only a demo credential, `scheduler.recover_once` therefore skips the demo trade without a log line. In the offline test, a demo trade whose target was deleted was not re-placed by the recovery loop. The start-up `recover_once(include_healthy=True)` has the same gap.
+
+What this means for the demo:
+
+| Item | Works in the demo today | Why |
+|---|---|---|
+| Entry, stop, target placement | yes | `lifecycle.open_live_trade` via the main path |
+| Target and stop validation, repair | yes, every main-loop round (30 s in the isolated setup, live default 300 s) | `process_account` calls the check |
+| Target or stop fill booked once | yes, main loop | same |
+| The 15 s recovery check and its request cost | NOT measurable | the recovery loop never reaches the demo trade |
+| Leftover sweep after a hand close | only through main-loop rounds | the 10 minute sweep is driven by the recovery loop |
+
+Decision for you (Card S, not part of this card): make `reconcile_account` and `check_targets_account` demo-aware the same way the main path is (resolve the demo credential, `sandbox=True`, `is_demo` context). Without it the 15 s measurement in section 5 cannot be taken, and the live service would behave differently from the main path for any future demo account that owns a target. Recommended: yes, as its own small PR with its own tests, before the measurement is relied on. Until then this plan measures the main loop and says so in the results table.
+
+## 1. Isolation from the live service
+
+The demo runs in its own folder, with its own database, lock file, environment file and process. The helper refuses to touch anything else.
+
+| Item | Live service | Isolated demo | Read from |
+|---|---|---|---|
+| Working folder | live checkout and state | `~/mba-demo/state` (any folder you choose) holding `demo.env`, `demo.sqlite3`, `demo.lock`, `meter.jsonl`, `.mba-isolated-demo` | helper |
+| Database | `DATABASE_URL` (default `sqlite:///./mba_bot.db`, config.py:653) | `sqlite:///<folder>/demo.sqlite3` | config.py:653 |
+| Encryption key | `ENCRYPTION_KEY` (config.py:654) | a Fernet key the helper generates into `demo.env`. The live key is never read. | config.py:654 |
+| Lock file | `MBA_BOT_LOCK_FILE` (default `./mba_bot.lock`, config.py:700), taken in main.py:34 | `<folder>/demo.lock`, so it cannot collide with the live lock | config.py:700, main.py:34 |
+| Process and port | systemd service | a foreground process in your shell. The bot opens no listening port (no `listen`/`bind` in the bot process). The API server is not started. | grep, not proven by running |
+| Interpreter | the service's | your own virtual environment (`python -m venv ~/mba-demo/venv`, `pip install -e <checkout>`) or any interpreter that only reads the checkout | |
+| Telegram | live bot token | placeholder token `isolated-demo-no-telegram`. The account has no notification target, so `lifecycle._notify` skips (lifecycle.py:207-211). Without a token and chat `strategy_guards.alert_owner` only logs (strategy_guards.py:284). The token must be set because `notifications/__init__.py:13` raises when the channel is telegram and the token is unset. | |
+| Exchange | live | demo only: the account is demo-enabled, the client is built with `sandbox=True`, and `exchange.assert_routing` proves demo-only hosts | onboarding.py:175, demo_runner.md |
+
+### What makes a mistake impossible (each is a check in `isolation_problems`, run before every command that touches the app)
+
+1. Marker file `.mba-isolated-demo` must exist in the folder. The helper writes it only in `setup`.
+2. `demo.env` must be mode 0600 and contain only these names: `DATABASE_URL`, `ENCRYPTION_KEY`, `MBA_BOT_LOCK_FILE`, `DEMO_RUNNER`, `EXCHANGE_TAKE_PROFIT`, `TAKE_PROFIT_MODE`, `POLL_INTERVAL_SECONDS`, `RECOVERY_INTERVAL_SECONDS`, `ENABLED_STRATEGIES`, `TELEGRAM_BOT_TOKEN`. Any other name (a payment, mail, JWT, owner-alert or Binance variable) refuses.
+3. `DATABASE_URL` and `MBA_BOT_LOCK_FILE` must point inside the folder. A live path refuses.
+4. `DEMO_RUNNER=true`, `TAKE_PROFIT_MODE=off`, `EXCHANGE_TAKE_PROFIT` true or false, Telegram token equal to the placeholder.
+5. The database (opened read-only with the stdlib) must carry `PRAGMA user_version = 7742001`, hold exactly one customer with an `.invalid` address, zero live credentials, at most one account, and no `live_trading_enabled_at` or `bot_started_at`. A live database has none of this, so pointing the helper at it refuses.
+6. No `.env` file in any folder above the code (python-dotenv searches upward, config.py:20). `PYTHON_DOTENV_DISABLED=1` is also set as a second guard.
+7. The app is started with an environment built only from `demo.env` plus `PATH`, `HOME`, `LANG`, `LC_ALL`, `PYTHONPATH`. Variables exported in your shell (for example the live service's) are dropped.
+8. Refuses when started under systemd (`INVOCATION_ID` or `JOURNAL_STREAM` set).
+9. `force-entry` refuses a non-demo account, a live-flagged account, spot, `EXCHANGE_TAKE_PROFIT` off, an open trade in the database, an existing position, or resting bot orders.
+
+Not verified: that `PYTHON_DOTENV_DISABLED` is honored by the python-dotenv version on your machine (it is by 1.2.3 here). Guard 6 does not depend on it. Not verified: that no live database ever carries user_version 7742001 (it is a number chosen for this tool; SQLite leaves it at 0 by default and Alembic does not use it).
+
+## 2. Creating the demo account and entering keys
+
+You type the keys. Claude never sees them. Keys are never arguments, never printed, never logged and never written in clear.
+
+1. Create the demo API key on Binance Futures demo. Give it trade rights, no withdrawal. Restrict it to your IP if the page offers it.
+2. `python ops/testnet/isolated_demo.py setup --dir ~/mba-demo/state --pair BNB/USDT --capital 100`
+3. The helper asks for the API key and secret at a hidden prompt (`getpass`). It then:
+   - generates a Fernet key for this folder and writes `demo.env` (0600);
+   - checks the keys with `fetch_balance` on a sandbox client (nothing stored if refused, balance not printed);
+   - creates one customer (`isolated-demo@example.invalid`, paid), one futures account with `demo_enabled_at` set, and a `DemoCredential` row encrypted with the folder's own key;
+   - sets `user_version`.
+4. The live `ENCRYPTION_KEY` is never read. The demo credential is unreadable by the live service and the live key cannot decrypt it.
+
+Not tested: the interactive prompt of `setup` itself (the tests drive its parts, not a terminal). Test it first with a wrong key and expect "nothing was stored".
+
+## 3. Settings and the entry
+
+`demo.env` as written by `setup`:
+
+```
+DEMO_RUNNER=true
+EXCHANGE_TAKE_PROFIT=true
+TAKE_PROFIT_MODE=off
+POLL_INTERVAL_SECONDS=30
+RECOVERY_INTERVAL_SECONDS=15
+ENABLED_STRATEGIES=ema
+```
+
+- `EXCHANGE_TAKE_PROFIT=true` and `TAKE_PROFIT_MODE=off` are the only allowed combination (the refusal table in exchange_take_profit.md).
+- `ENABLED_STRATEGIES=ema` keeps the normal strategy path possible. The EMA strategy on the 1h timeframe signals rarely, so do not wait for it.
+- The poll interval is 30 s (live default 300 s, config.py:655) so steps finish in minutes. The recovery interval is the live default 15 s (config.py:698).
+
+### Forced entry (`force-entry`)
+
+It calls the bot's own `lifecycle.open_live_trade`: write-ahead row, entry market order, fill read, stop placement and confirmation, then the target. It uses the minimum quantity and a stop at `price x (1 - r/100)` for a long (`--r-pct`, default 0.2 percent). 1R is therefore about 0.2 percent of price and the target about 0.2 percent above entry, so a fill needs only a small move and may take minutes or hours. Use a larger `--r-pct` (0.5) for the steps where you want it to NOT fire while you test.
+
+What it bypasses:
+- the strategy signal and the closed-candle checks;
+- risk sizing against allocated capital (it uses the minimum size);
+- the leverage and margin-mode reads and ceilings;
+- the pre-entry protection check, strategy guards, the multi-trade risk cap.
+
+What it does not bypass: the kill switch, the one-trade rule, the signal gate after a take-profit close (so step 4.7 tests the real gate), the stop confirmation, and everything from the entry order onward. No bot code knows about this script. Because it skips the entry-side reads, it proves nothing about those reads.
+
+## 4. Checklist: what the demo must observe
+
+Run the bot with `run` and read its log (`demo.log`) plus `status` (trade rows as percent and R only, resting orders).
+
+| # | Observe | Evidence |
+|---|---|---|
+| 4.1 | Entry fill and stop confirmed before the target | Log: no "exchange take-profit placed" line before the stop is confirmed. DB: `protection_status=protected` while `target_state` is `planned` then `active`. Exchange: `status` lists one resting stop (id ends `s`) before a target (id ends `g1`). |
+| 4.2 | Target placed and read back | Log: `exchange take-profit placed at <price> (CONTRACT_PRICE)`. DB: `target_price` = entry + R rounded to tick (long), `target_seq=1`, `target_state=active`, `target_fails=0`. Exchange: the target is `TAKE_PROFIT_MARKET`, closePosition, CONTRACT_PRICE. |
+| 4.3 | Target fills: books once, cancels the stop | DB: one closed trade row, `close_reason=take_profit_market`, `exit_price` near target, r_multiple about 1.0 less costs. Exchange: no resting orders on the symbol, position 0. Log: no second close line. If the market does not reach the target, move the market for it by hand only on demo (see 4.5 for a hand close, which is a different test). |
+| 4.4 | Stop fills: books once, cancels the target | Use `--r-pct 0.2` and wait, or place the demo stop close by letting price fall. DB: `close_reason=exchange_stop_triggered` (the stop's label), one row. Exchange: no resting orders. Telegram label (never sent here): "stop-loss triggered at Binance". |
+| 4.5 | Hand close and leftover sweep | Close the position by hand in the demo web UI. Log: `leftover_cancelled: <n> bot conditional order(s) on <pair> after the trade closed` or `cancelling a bot conditional order (<why>)`. Exchange: `status` shows no resting bot orders afterwards. Note: the 10 minute sweep is driven by the recovery loop, so see section 0. Stop rule: if an order survives 10 minutes, record it and run `cleanup`. |
+| 4.6 | Stop and target firing in one round | Cannot be forced on demo. Covered offline with the fake exchange (tests in PR 147). Record "not observed". If both ever fire, expect one row, label of the stop. |
+| 4.7 | New entry blocked in the same candle after a take-profit close, allowed in a later candle | After 4.3, run `force-entry` again inside the same 1h candle. Expect refusal and the log line `not entering <pair>: the last trade on this pair and strategy was closed by its take-profit and no new candle has opened (a fresh signal is required)`, no order sent. Run `force-entry` again after the next hour opens: allowed. Timing: enter near :50, expect the block until :00 of the next hour (the bucket is the strategy timeframe, default 1h). Note `force-entry` has no strategy id of its own, so confirm in the first run which strategy id the trade carries and that the gate used the same one. |
+| 4.8 | Placement failure path | Run `fill-slots --leave 1` while flat. It places non-bot conditional orders (prefix `chkfill`, minimum size, trigger 35 percent below price) until Binance refuses, then frees one slot. Then `force-entry`: the stop takes the free slot, the target is refused. Expect the log `exchange take-profit placement failed (<reason>), try 1 of 3`, tries 2 and 3 on later rounds, then `target_state=take_profit_unavailable`, `target_fails=3`, trade still open with its stop, nothing force-closed. The demo limit is unknown (27 conditional orders were accepted without refusal in the earlier run). If `fill-slots` reaches its cap of 150 without a refusal, this path cannot be provoked on demo, so record "not provokable". It cancels every filler it placed. `cleanup` also cancels `chkfill` orders. |
+| 4.9 | Setting switched off while a target trade is open | Open a trade with the target on. Stop the bot (Ctrl-C), set `EXCHANGE_TAKE_PROFIT=false` in `demo.env`, run `guard`, start `run`. Expect the target to still be validated every round (stored rows govern): delete the target with `break --role target` and see it repaired; the log shows `the resting target does not match the plan (...)`. Restore `EXCHANGE_TAKE_PROFIT=true` afterwards. Then open a new trade with the setting off and expect no target. |
+| 4.10 | Restart while a target trade is open | Ctrl-C the process, start `run` again. Expect the trade to be loaded as is, no second target, `target_seq` unchanged unless repaired, `status` shows one stop and one target. Delete the target after restart with `break --role target` and expect a repair (a new id with a higher sequence). Start-up recovery skips the demo trade (section 0), so repair comes from the main loop. |
+| 4.11 | Stop repaired too | `break --role stop`. Expect `the resting stop does not match the trade (...)` and a new stop. The position must not stay without a stop longer than one main-loop round plus the repair call. |
+
+Stop rule for every step: if the position has no stop on the exchange and the bot does not repair it within 3 main-loop rounds (90 s), stop the bot, run `cleanup`, and report the log. A missing stop is the one result that ends the demo.
+
+## 5. Measurements
+
+1. `weigh` (bot stopped, one open trade with a target): the used-weight change per call of the open-orders call and of the position read, and the implied weight per minute of the 15 s check (8 requests per minute, so 4 times the sum of the two per-call weights). Earlier owner run: open-orders weight 1 per call, median 347 ms. The position read has not been measured.
+2. `meter-summary` after a run: request counts per path per minute, failures, the median latency and the highest `x-mbx-used-weight-1m` seen in any minute. The meter records the URL path only, never query strings or signatures.
+3. `break --role target|stop`: seconds from the cancel to a new resting order with a new client id. It cancels exactly one order and reads back every second until the replacement shows.
+4. Limits to read the result against: a Binance request weight cap of 2400 per minute is published for the main API (Binance documentation, not read in this session, verify before relying on it).
+
+Only the main loop is measured until Card S (section 0). A measurement of the 15 s check requires the recovery loop to reach demo trades.
+
+## 6. Run sheet
+
+Setup (once)
+1. `python -m venv ~/mba-demo/venv && . ~/mba-demo/venv/bin/activate && pip install -e <checkout>`. Stop if pip fails.
+2. `python ops/testnet/isolated_demo.py setup --dir ~/mba-demo/state --pair BNB/USDT --capital 100`. Stop if it refuses the keys.
+3. `python ops/testnet/isolated_demo.py guard --dir ~/mba-demo/state`. Stop unless it prints PASS.
+
+Each session
+4. Confirm the live service is untouched (you do this in your own shell; nothing here touches it).
+5. `python ops/testnet/isolated_demo.py run --dir ~/mba-demo/state 2>&1 | tee ~/mba-demo/state/demo.log` in terminal A.
+6. In terminal B: `status`, then `force-entry --side long --r-pct 0.5`, then `status`. Stop if no stop rests after one main-loop round.
+7. Work through the checklist 4.1 to 4.11 in order. Mark each PASS, FAIL or not observed.
+8. After step 4.8: `cleanup` and confirm no `chkfill` orders remain.
+9. Measurements: stop the bot, `weigh`, then `meter-summary`.
+
+Cleanup (always, also after any stop)
+10. Ctrl-C the bot. `python ops/testnet/isolated_demo.py cleanup --dir ~/mba-demo/state` and type yes. It cancels bot-prefixed and `chkfill` orders and market-closes the position (reduce only). It must report 0 bot orders and 0 position left.
+11. Confirm in the demo web UI: flat, no open orders.
+12. `status` shows no open trade. To start over, delete the folder.
+
+Results table to paste back whole
+
+| Step | Result (PASS / FAIL / not observed) | Evidence (log line, DB field, exchange state) |
+|---|---|---|
+| 4.1 stop before target | | |
+| 4.2 target placed, read back | | |
+| 4.3 target fill books once | | |
+| 4.4 stop fill books once | | |
+| 4.5 hand close and sweep | | |
+| 4.6 stop and target same round | | |
+| 4.7 same-candle block, later candle allowed | | |
+| 4.8 placement failure | | |
+| 4.9 setting off with open target trade | | |
+| 4.10 restart with open target trade | | |
+| 4.11 stop repair | | |
+| weigh: weight per call (open orders, position) | | |
+| meter-summary: requests/min, failures, max used weight | | |
+| break target: seconds to repair | | |
+| break stop: seconds to repair | | |
+| cleanup: flat, no orders | | |
+
+## 7. What a demo cannot prove
+
+- `CONTRACT_PRICE` on a spike. The target triggers on the last traded price, so a one-tick wick can fire it where the mark-price stop would not. Demo liquidity is thin and not the live book, so a demo wick says little about live behaviour.
+- Live-exchange differences: order limits per symbol, rate limits, matching under load, fill slippage on a full close, partial fills, fees (the demo fee schedule may differ).
+- Both orders firing in the same round on the exchange (section 4.6). Only the fake exchange covers it.
+- The sweep timing in the recovery loop, and the 15 s request cost, until Card S.
+- That the helper's `force-entry` matches a real strategy entry. It skips the entry-side reads.
+
+Watch in the first live trades (after your written approval, with the setting on and the polled layer off):
+- Target placed within one round after the stop confirmation; `target_state=active`.
+- On a take-profit close: one row, `take_profit_market`, exit near the target, no resting orders afterwards.
+- Count of `take_profit_unavailable` and `exchange take-profit placement failed` lines.
+- Any `leftover_cancelled` or `leftover_not_cancelled`.
+- The cost of a full close at 1R against the previous behaviour, which you already accepted.
+- A target fired by a wick that the mark-price stop did not confirm.
+
+## 8. Assumptions
+
+Read from code (file and line at ec6bc66):
+- config.py:20 `load_dotenv()` at import, searches upward, does not override existing variables.
+- config.py:653 DATABASE_URL default, :654 ENCRYPTION_KEY, :655 POLL_INTERVAL_SECONDS default 300, :698 RECOVERY_INTERVAL_SECONDS default 15, :700 MBA_BOT_LOCK_FILE default, :742 DEMO_RUNNER, :763 EXCHANGE_TAKE_PROFIT.
+- main.py:34 lock, :37 `init_db`.
+- onboarding.py:175 demo mode resolves when paid, demo-enabled and no live flags.
+- notifications/__init__.py:13 raises when the Telegram token is missing.
+- lifecycle.py:207-211 `_notify` skips when there is no notification target.
+- strategy_guards.py:284 `alert_owner` only logs without a token and an owner chat.
+- trader.py:162 and :177 main path handles demo; trader.py:2503-2508 and :2544-2547 recovery paths do not.
+- account.py (about :760 to :860) demo-credential routes check keys with `fetch_balance` on a sandbox client.
+- exchange_target.py log lines as quoted in section 4.
+
+Not verified:
+- That the python-dotenv version on your machine honors `PYTHON_DOTENV_DISABLED`.
+- That no live database carries `user_version` 7742001.
+- The demo conditional-order limit (27 accepted, no refusal), and whether demo accepts every call the live API does.
+- That the billing and other background loops are no-ops in the isolated database.
+- The bot process opens no listening port: found by search, not by running.
+- The interactive `setup` prompt (only its parts are tested).
+- The Binance weight cap quoted in section 5, and every Binance behaviour in this plan, until read from the official page or proven on demo.
