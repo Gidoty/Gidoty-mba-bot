@@ -373,3 +373,83 @@ def _close_open_trades(aid, reason):
 def DB_db(tmp_path):
     init_db(f"sqlite:///{tmp_path}/don.db")
     return tmp_path
+
+
+# ------------------------------------------------------------------------------------------------ 6. the configuration changes while a trade is open
+# Rule: an open trade follows its STORED level rows (their targets, quantities and stop actions); the configuration only decides trades that have no rows yet.
+from mba_bot.models import TakeProfitSetting  # noqa: E402
+from test_take_profit_live import L2, L3, L4, L5  # noqa: E402
+
+
+def set_account_config(aid, config):
+    with session_scope() as s:
+        row = s.get(TakeProfitSetting, aid)
+        text = take_profit.validate_config(config).to_json()
+        if row is None:
+            s.add(TakeProfitSetting(account_id=aid, config=text))
+        else:
+            row.config = text
+
+
+def drop_account_config(aid):
+    with session_scope() as s:
+        row = s.get(TakeProfitSetting, aid)
+        if row is not None:
+            s.delete(row)
+
+
+def test_rows_written_under_the_five_step_preset_keep_working_after_the_config_becomes_full_close_1r(monkeypatch, db, caplog):
+    client, settings, aid, t = open_trade(monkeypatch)  # the default preset: five levels
+    run_round(aid, client, settings, price=95.0)  # nothing reached: the five rows are written
+    assert len(rows(aid)) == 5
+    set_account_config(aid, FULL)  # the owner (or an account setting) changes the config while the trade is open
+    caplog.set_level(logging.INFO)
+    run_round(aid, client, settings, price=L1 + 1, now=BASE + timedelta(minutes=6))
+    after1 = the_trade(aid)
+    assert after1.status == "open" and client.position == pytest.approx(0.212 - 0.063)  # level 1 sold ITS stored 30 percent, not everything
+    assert after1.stop_loss_price > 90.0  # and its stored stop action (breakeven) ran, not the new config's "none"
+    for price, minutes in ((L2 + 1, 12), (L3 + 1, 18), (L4 + 1, 24), (L5 + 5, 30)):
+        run_round(aid, client, settings, price=price, now=BASE + timedelta(minutes=minutes))
+    final = the_trade(aid)
+    assert final.status == "closed" and final.close_reason == "take_profit" and client.position == 0 and client.violations == []
+    assert row_states(aid) == {1: TP_FILLED, 2: TP_FILLED, 3: TP_FILLED, 4: TP_FILLED, 5: TP_FILLED}
+    assert not [r for r in caplog.records if "round failed" in r.getMessage()]  # no round was lost to an exception
+
+
+def test_rows_written_under_full_close_1r_still_close_everything_at_1r_after_the_config_becomes_the_five_step_preset(monkeypatch, db):
+    client, settings, aid, t = open_trade(monkeypatch, config=FULL)
+    run_round(aid, client, settings, price=95.0)
+    assert len(rows(aid)) == 1
+    drop_account_config(aid)  # back to the default five-step preset
+    run_round(aid, client, settings, price=L1 + 1, now=BASE + timedelta(minutes=6))
+    a = the_trade(aid)
+    assert a.status == "closed" and a.close_reason == "take_profit" and client.position == 0  # the stored single level is the last level
+    assert closing_orders_asked(client) == [(pytest.approx(0.212), True)]
+    assert row_states(aid) == {1: TP_FILLED}
+
+
+def test_a_trade_with_no_rows_yet_is_decided_by_the_current_config(monkeypatch, db):
+    client, settings, aid, t = open_trade(monkeypatch)
+    set_account_config(aid, FULL)  # changed before the layer ever saw this trade
+    run_round(aid, client, settings, price=95.0)
+    assert len(rows(aid)) == 1 and rows(aid)[0][3] == 0.0  # one level (planned quantity 0: the last level closes whatever remains)
+    run_round(aid, client, settings, price=L1 + 1, now=BASE + timedelta(minutes=6))
+    assert the_trade(aid).status == "closed" and client.position == 0
+
+
+def test_the_same_rule_holds_on_paper(db):
+    settings, aid, tid = paper_trade("long", 1.0, 100.0, 90.0)  # preset full_close_1r in the settings
+    with session_scope() as s:
+        s.add(TakeProfitSetting(account_id=aid, config=take_profit.preset("example_five_step").to_json()))
+    paper_round(settings, aid, tid, 101.0)  # nothing reached: five rows written
+    with session_scope() as s:
+        assert len(take_profit_run.rows_of(s, tid)) == 5
+        s.delete(s.get(TakeProfitSetting, aid))
+        s.add(TakeProfitSetting(account_id=aid, config=take_profit.validate_config(FULL).to_json()))
+    for price in (110.5, 120.5, 130.5, 140.5, 155.0):
+        paper_round(settings, aid, tid, price)
+    with session_scope() as s:
+        t = s.get(Trade, tid)
+        assert t.status == "closed" and t.close_reason == "take_profit"
+        assert [r.state for r in take_profit_run.rows_of(s, tid)] == [TP_FILLED] * 5
+        assert t.pnl == pytest.approx(0.3 * 10.5 + 0.25 * 20.5 + 0.2 * 30.5 + 0.15 * 40.5 + 0.1 * 55.0)
