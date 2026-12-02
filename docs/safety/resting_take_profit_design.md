@@ -1,285 +1,368 @@
-# Resting take-profit order at 1R: design
+# Take-profit order at 1R held by Binance: design (revision 2)
 
 Status: DESIGN ONLY. No code, no setting, no test and no deploy comes with this document. The owner approves it in writing first. Only then does the reviewer write the implementation card.
 
-Goal (owner decision, 2 Dec 2026): when a trade opens and its protective stop is confirmed, the bot also places one reduce-only LIMIT order at entry plus 1R (long) or entry minus 1R (short) for the whole position. R is `take_profit.risk_distance(entry, initial_stop)`, that is `|entry - initial_stop|`. Binance fills it when the market reaches it. When it fills, the trade is closed, the stop is cancelled and the strategy waits for its next signal. The same code path serves every account. There is no owner-specific flag. The setting defaults to OFF and the owner edits it himself.
+Revision 2 (2 Dec 2026) replaces the resting LIMIT order of revision 1 with a conditional TAKE_PROFIT_MARKET order with `closePosition=true`, the same family as the existing protective stop. The owner's reason: profit should be realised without relying on a fill that may not happen. A LIMIT at 1R fills only when the market trades through that price. A trigger sends a market order when reached, so a touch is enough.
+
+Goal: when a trade opens and its protective stop is confirmed, the bot also places a conditional take-profit with `closePosition=true` at entry plus 1R (long) or entry minus 1R (short). R is `take_profit.risk_distance(entry, initial_stop)`, that is `|entry - initial_stop|` (`take_profit.py` 169). When Binance triggers it, the trade is closed, the stop is cancelled, and the strategy waits for its next signal. Same code path for every account, no owner-specific flag, default OFF, and the owner edits the setting himself.
 
 ## How to read the evidence tags
 
-- **code**: verified by reading this repository at the cited file and line (origin/main when this document was written).
-- **documented**: stated in a Binance page linked in the section "Binance sources".
-- **must be proven on demo**: not stated in any Binance page found, or the page is ambiguous. The demo script in item 9 decides it before any live use.
-- **not verified**: a secondary source or memory only. Treat it as unknown.
+- **code**: read in this repository at the cited file and line (origin/main at the time of writing). Line numbers drift. The implementation card re-reads each one.
+- **documented**: stated on a Binance page, with the link and, where it is a quote, the exact words.
+- **must be proven on demo**: not stated on a page found, or ambiguous. The demo script in section 13 decides it before any live use.
+- **not verified**: memory, a search-engine summary, or a page that could not be opened.
+- **reported by users**: seen in developer-forum threads. Never treated as documentation.
 
-Line numbers drift. The implementation card must re-read each line before relying on it.
+### Honest limit of the Binance evidence in this revision
+
+When this revision was written, `developers.binance.com` could NOT be opened from the working container (DNS failure: the host is outside the allowed network domains). Search-engine result summaries were available. Therefore:
+
+- Every sentence in quotation marks that is attributed to a Binance page below was supplied in the owner's card (O2) and was not re-read by Claude on the page. They carry the tag "documented (quoted from the card, page not re-read)".
+- Statements taken from search summaries carry the tag "not verified (search summary)".
+- The reviewer or owner should open the three pages in a browser once and confirm the quotes before the design is approved. This is listed as a pre-approval check in the section "Before approval".
 
 ## Binance sources
 
-- S1 New Order (USDT-M): https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api
-- S2 New Algo Order (conditional orders): https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Algo-Order
-- S3 Error codes: https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code
-- S4 Failed futures orders FAQ (reduce-only rejection and priority): https://www.binance.com/en/support/faq/detail/360039707291
-- S5 Order types FAQ: https://www.binance.com/en/support/faq/360033779452
-- S6 Fee FAQ (maker and taker): https://www.binance.com/support/faq/360033544231
+- S1 New Algo Order: https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Algo-Order
+- S2 Error codes: https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code
+- S3 New Order (regular endpoint): https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api
+- S4 Failed futures orders FAQ: https://www.binance.com/en/support/faq/detail/360039707291
+- S5 Fee FAQ: https://www.binance.com/support/faq/360033544231
+
+Quotes available (from the card, page not re-read):
+
+- S1 on `closePosition`: "Close-All, used with STOP_MARKET or TAKE_PROFIT_MARKET".
+- S2 -2021: "Order would immediately trigger".
+- S2 -4142: "REJECT: take profit or stop order will be triggered immediately".
+- S2 -4045: "Reach max stop order limit".
+- S1 on `priceProtect` (card wording, not a quote): for STOP_MARKET or TAKE_PROFIT_MARKET it compares MARK_PRICE and CONTRACT_PRICE against the symbol's `triggerProtect` from exchangeInfo.
+
+Search summary of S1 (not verified): endpoint `POST /fapi/v1/algoOrder`, `algoType=CONDITIONAL`, types STOP_MARKET, TAKE_PROFIT_MARKET, STOP, TAKE_PROFIT, TRAILING_STOP_MARKET, `closePosition` cannot be sent with `reduceOnly`, `workingType` is MARK_PRICE or CONTRACT_PRICE with CONTRACT_PRICE as default, `priceProtect` is "true" or "false" with default "false". The migration of conditional orders to the Algo service is dated 2025-12-02 by one third-party source and 2025-12-09 by another. Neither date was read in a Binance page.
 
 ---
 
 ## 1. Order type and parameters
 
-**Chosen type: a plain LIMIT order, `reduceOnly=true`, `timeInForce=GTC`, on the regular order endpoint.**
+**Chosen type: conditional `TAKE_PROFIT_MARKET`, `algoType=CONDITIONAL`, `closePosition=true`, no quantity, no `reduceOnly`, no `timeInForce`.**
 
-| Statement | Tag |
-|---|---|
-| A LIMIT order with `reduceOnly=true` is accepted in One-way Mode and cannot be sent in Hedge Mode. `reduceOnly` cannot be combined with `closePosition=true`. | documented (S1) |
-| The bot refuses Hedge Mode for every account, so `reduceOnly` is always legal here. | code: `exchange.py` 323 to 328 (`UnsupportedAccountMode`) |
-| `timeInForce=GTC` keeps the order resting until it fills or is cancelled. | documented (S1) |
-| Price must sit on the tick, quantity on the step, and the order must pass the minimum notional. A reduce-only order is, to our reading, exempt from the minimum notional check. | tick and step: documented (S1). Notional exemption: must be proven on demo |
-| The existing stop is placed as a conditional market order through the Algo Order path with `closePosition=True`, `workingType=MARK_PRICE`, and a fallback to `reduceOnly` with the exchange-confirmed position size. | code: `venue.py` `place_protection` 932 (closePosition 941, fallback 959), `KIND_FUTURES_REDUCE` 51 |
-| The stop uses `closePosition`, so Binance sizes it to the whole position at trigger. A resting reduce-only LIMIT for the whole position is therefore not "more than the position" while the position is whole. | stop sizing: documented (S1, S2). Behaviour of both together: must be proven on demo |
-| Whether Binance accepts a reduce-only LIMIT for the full position while a `closePosition` stop exists on the same side, and what it does with the LIMIT at stop trigger (reject, cancel or ignore it), is not stated on the pages found. | must be proven on demo |
-| Reduce-only orders can be rejected (code -2022 `REDUCE_ONLY_REJECT`) or auto-cancelled when a higher-priority reduce-only order would make the position smaller than the sum of reduce-only orders. | documented (S3, S4) |
+New Algo Order parameters for this order (S1; names from the search summary, not verified on the page):
 
-Why LIMIT and not TAKE_PROFIT or TAKE_PROFIT_MARKET:
-
-- TAKE_PROFIT_MARKET is a conditional order. It sits in the Algo list and fires a market order when the mark price reaches the trigger. It would fill as a taker with slippage and would be read back through the same Algo path as the stop. It needs no new venue method. It also cannot be a resting order in the sense the owner asked for (a price on the book).
-- A LIMIT order rests on the book at exactly the target. It fills at the limit price or better. The owner asked for this.
-- The cost: it is a regular order, not an Algo order. `list_open_bot_orders` already lists both conditional and regular orders (`venue.py` 1022), and `cancel_by_client_id(cid, conditional=...)` already takes the flag (`venue.py` 576). `place_exit` places a regular reduce-only order today (`venue.py` 1032), so the building block exists.
-
-Client id: a new role letter is not needed. `lifecycle.tp_client_id` (137) already builds ids with role letter `t`. The resting order gets its own id with a distinct sequence so it never collides with polled take-profit part ids. The id is deterministic from the trade id, so `find_order` makes a retry safe (the same idempotence pattern as the exit order).
-
-Rounding: the target is rounded to the tick toward the trade (long: round the sell price UP to the next tick, short: round the buy price DOWN) so the fill is never worse than 1R by a rounding step. The stop uses `round_stop` (`venue.py` 522) which aligns to the tick for its own side. The implementation card adds one `round_target` beside it.
-
-## 2. Two orders on one position
-
-The two orders are the stop (conditional, `closePosition`) and the resting LIMIT (regular, reduce-only). Binance has no link between them found in the documentation (see "Unverified statements" below). The bot must therefore be the only link.
-
-Rule of the design: **the bot never relies on Binance to cancel the other order. After any close it cancels the leftover by id and then reads the open orders back.**
-
-Sequence per case. "Read-back" means `list_open_bot_orders` plus `signed_position`.
-
-(a) TP fills first.
-1. A round (or the user data stream, item 5) sees that the TP order is `FILLED` or that the position is flat while the TP id is gone.
-2. Cancel the stop by id (`cancel_protection`, same call `execute_exit` uses at `lifecycle.py` 1038). A Futures failure there is ignored today. For this path it must NOT be ignored: if the position is flat and the stop cancel fails, mark attention, because a closePosition stop on a flat position cannot open anything (Binance rejects `closePosition` triggers with no position, documented S1) but the order must still be removed.
-3. Run `_finalize` and `_clear_leftover_orders` (`lifecycle.py` 932 and 1007). This cancels every bot-prefixed order on the symbol.
-4. Read back: the open bot orders list must be empty and `signed_position` must be 0. If not empty, retry the cancel next pass and set attention `exit_failed`-style after the second miss (the pattern in `reconcile_trade`, CLOSING branch, `lifecycle.py` 1369).
-
-(b) Stop fills first.
-1. The stop fires. The position is flat. The reduce-only LIMIT is now an order with nothing to reduce. Binance behaviour for it is not stated on the pages found (cancel by the exchange, or it stays and is rejected at match). **must be proven on demo.**
-2. The bot's existing path already handles a stop fill: `reconcile_trade` records `exchange_stop_triggered` and runs `_clear_leftover_orders`, which cancels the TP order by prefix (code: `lifecycle.py` 1007 to 1013).
-3. Read back: open bot orders empty.
-
-(c) Both in the same second.
-1. The position can only be closed once. One order takes the position to 0. The other cannot increase it: the stop is `closePosition` and the LIMIT is `reduceOnly`, and Binance rejects a reduce-only order that would not reduce (documented S1, S3 -2022).
-2. The bot decides the close reason from the fills it reads: if the exit fills on the TP order id carry the quantity, reason `take_profit_resting`; if the stop id carries it, `exchange_stop_triggered`. A mixed result (part from each) is possible in theory only when the TP partly filled (item 3). It then follows the partial rule.
-3. Then step (a).3 and (a).4 run, so both orders are gone either way.
-4. Must be proven on demo: that the exchange never fills both beyond the position (it cannot by the reduce-only rule, but the demo records it).
-
-(d) Closed by hand (the customer closes on the Binance screen).
-1. The position goes to 0. Both bot orders stay. The stop is `closePosition` and cannot act on a flat position. The LIMIT is reduce-only and cannot act on a flat position.
-2. The next `reconcile_trade` sees no position and records the close (`finalize_exchange_close`, `lifecycle.py` 987) which calls `_clear_leftover_orders`.
-3. Before that cleanup runs there is a window of up to one round (RECOVERY_INTERVAL_SECONDS 15 in `config.py` 342 and 695, or the 300 second poll when recovery is not running; the implementation card states which). In this window the customer could open a NEW position by hand on the same symbol. A reduce-only LIMIT then reduces the NEW position if it is on the same side as the closing direction. This is the one real hazard. Mitigation: the pre-entry check already cancels stale bot orders and refuses entry if a position exists (`lifecycle.py` 232 to 250). The design adds the same check to the recovery round: "position exists and no open trade row owns it, and a bot TP order exists: cancel the TP order and raise attention". The customer's own orders are never touched (`_bot_owned`, `venue.py` 373).
-
-**Proof that no state leaves an order that could open or increase a position.**
-- The stop is `closePosition` or `reduceOnly` (`venue.py` 941, 959). It cannot increase a position.
-- The TP is `reduceOnly` by construction. A test (item 9) asserts that no order the bot places has `reduceOnly` False except the entry.
-- Therefore the worst state is an order that CAN reduce someone else's new position. State (d) above is the only way. It is bounded by cancel-on-sight in the recovery round and by the pre-entry check.
-- Hedge Mode is refused, so a reduce-only order never targets the opposite leg of a hedge.
-
-## 3. Partial fills of the TP order
-
-A resting LIMIT can fill in parts. This is the normal case on a thin book.
-
-Detection: the order's `filled` quantity read from the exchange (`fetch_order` by client id, and the user data stream later). The poll compares it to the stored `filled_qty`.
-
-Stop for the remainder: because the stop is `closePosition`, Binance sizes it to what is left. **No stop change is needed for a TP partial.** This is the main reason to keep `closePosition` for the stop. The fallback kind `KIND_FUTURES_REDUCE` stores an explicit quantity. For a trade whose stop is of that kind, the design replaces the stop through `move_stop` (`lifecycle.py` 1247: place new, verify, then cancel old) with the remaining quantity, and refuses to enable the resting order for an account whose stop falls back to reduce-only (a start-up check, item 8).
-
-Take-profit rows: a single row, level 1, for the TP order. The implementation records the row as `partial` with the filled part (`filled_qty`, `avg_price`) at each poll and `filled` at the last part. `_expected_remaining` (`take_profit_run.py` 108) subtracts only rows in state `filled`. It would therefore ignore the partial row. The card must decide between two safe options:
-- Option A (recommended): add a state `partial` to the sum used by `_expected_remaining`. This changes a money path function and needs its own mutation tests.
-- Option B: do not store a row until the order finishes (`FILLED`, cancelled or expired). `remaining` is then read from the exchange position, which `execute_exit` already does (`lifecycle.py` 1016 onward, `min(abs(signed), trade.quantity)`).
-
-Card M's display logic (the `partial_figures` helper) reads rows in state `filled`. With option B a partly filled TP shows no banked amount until it ends. With option A it shows at once.
-
-Rest of the position after a partial: it stays under the stop. The TP order keeps resting for what is left. If the price moves back and the stop fires, the stop closes the rest and the TP order is cancelled (item 2b).
-
-Cancel and replace of the TP order is never done on a partial. The quantity of a resting reduce-only order shrinks with the position by itself only if Binance does so; **must be proven on demo** (documented behaviour in S4 is that reduce-only orders may be cancelled or reduced when the position shrinks, so a surplus must not remain).
-
-## 4. Interaction with stop moves
-
-Every place that cancels or replaces orders (code, from `lifecycle.py`):
-
-| Place | Line | What it cancels | Can it touch the TP order? |
-|---|---|---|---|
-| Pre-entry stale check | 232 to 250 (`cancel_by_client_id` at 245) | every bot-prefixed order, before a NEW entry | Only before an entry. There is no trade yet, so no TP order should exist. A TP found here is stale and is right to cancel. |
-| `_clear_leftover_orders` | 1007 to 1013 | every bot-prefixed order, after a close | Yes, and that is wanted: it is the post-close cleanup. |
-| `execute_exit` stop cancel | 1038 (`cancel_protection`) | the stop by its id | No, id-specific. |
-| `move_stop` | 1313, 1328 (cancels the NEW stop on failure), 1334 (cancels the OLD stop) | stop ids only | No, id-specific. |
-| `_cleanup_stale` | 1454 to 1466 | every bot-prefixed order whose id is not in `keep`, where `keep` is only the current stop id | **YES. This would cancel a resting TP order every cycle.** |
-| `venue.cancel_by_client_id` caller in `venue.py` | 608 | by id | No. |
-
-Finding: `_cleanup_stale` is the one place that would destroy the TP order by accident. The implementation card must add the trade's TP client id to `keep` (and only when the setting is on and the trade owns a TP row). A mutation test removes it and must fail (item 9).
-
-`move_stop` places the new stop first, verifies it, then cancels the old one, so there is no unprotected window. It never cancels the TP order. It cannot duplicate it either, because the TP id is a separate sequence.
-
-Profit lock (`PROFIT_LOCK_R`, `config.py` 479 to 483, `trader._live_profit_lock` 2244): moves the stop to entry plus the cost buffer once the best price has gone `profit_lock_r` x R past the entry. This uses `move_stop`, so it leaves the TP alone. Interaction to state plainly: with a TP at exactly 1R and a profit lock at 1R or less, the lock may move the stop to break even, and the TP still fills at 1R. A lock above 1R never triggers (the trade is closed first). No conflict.
-
-Take-profit stop actions (`take_profit.py` `stop_action`: none, breakeven, trail): used only by the polled layer. With the resting order ON, the polled layer is OFF for that trade (item 8), so no stop action runs.
-
-## 5. Fill detection and accounting
-
-Model: the last-level close path from Card N (`take_profit_run._live_level` with `is_last`, closing through `lifecycle.execute_exit(reason="take_profit")`, then `_record_full_close`).
-
-Detection options:
-1. Poll (round every 15 seconds in recovery, 300 seconds in the main loop, see `config.py` 342 and 652). Latency up to one interval. After the fill the position is flat and the stop is still resting until the bot cancels it. In that window the stop cannot act (closePosition on flat). Exposure is zero in money terms, one order of clutter.
-2. User data stream (`ORDER_TRADE_UPDATE`): lower latency. It needs a listen key keepalive and reconnect handling. **Not proposed for the first version.** Poll only, since the protection has no money window (previous bullet).
-3. Read-back after every cancel and after every restart (item 6).
-
-Accounting after a TP fill:
-- status `closed`; `close_reason` = a new constant `take_profit_resting`; `exit_order_id` = the TP order id; `exit_price` = the average of the exit fills (`venue.realized_exit` 1046).
-- pnl: `_finalize` computes from the exchange fills since opening, capped at the original quantity, gross (`lifecycle.py` 932, Card M audit). A resting fill goes through the same function, so parts are counted once.
-- Fees: `fills_fee_quote` (`venue.py` 432) sums the commission on the fills and stores `entry_fee_quote` and `exit_fee_quote`. **The real fee is read from the account's own fills, never assumed.** Fee asset other than USDT (BNB) is handled by the existing conversion in `fee_value`.
-- Funding: `funding_quote`, separate, as today.
-- `live_slot`: freed because the status is terminal.
-- Give-back alert: per-unit R, no quantity, no change.
-- Telegram: one exit line "Exited ... (take profit)" through the existing exit message, with the new reason text.
-- History and dashboard: they read the trade row. Card M's helper shows a remaining of 0 for a fully closed trade and is not called for terminal trades.
-
-Maker or taker class of the fill (owner question):
-- A LIMIT order that rests on the book before it trades is a maker order. The part that executes immediately on arrival is a taker (documented S6). Because the bot places the TP when the price is at the entry and the target is 1R away, the order will rest and fill as maker in the normal case.
-- If the market gaps through the target before the order is placed (late placement after an outage), the order may be marketable on arrival. Then it fills as taker at a better price than the limit. The design allows this and does not skip the order. The real class shows in the fill (`maker` flag in the trade list, **must be proven on demo** that the field is present on the fill returned by ccxt) and in the commission amount.
-- The fee rate depends on the account tier and on BNB discount. The bot does not assume a rate. It reads `commission` and `commissionAsset` from each fill.
-
-## 6. Restart and outage behaviour
-
-State kept in the database: the TP client id sequence and the row. After a restart the bot has no memory of the exchange, so it reads back.
-
-Start-up reconciliation (per account, per symbol with a bot trade or a bot order):
-1. Read the position and the open bot orders.
-2. Trade open and position held: expect the stop and the TP order. If the TP is missing and the row says not filled, re-place it by the deterministic id (`find_order` first). If the stop is missing, the existing protection repair runs first. The TP is never placed before the stop is confirmed.
-3. Trade open, position flat: finalize through `finalize_exchange_close`, cancel leftovers.
-4. Trade closed or no trade, bot orders present: cancel them (`_clear_leftover_orders` pattern) and log once. This covers "orders left after a trade the bot thinks is closed".
-5. A position with no trade row: existing behaviour (attention, entry refused). The TP is not placed.
-
-Outage cases:
-- Bot down, TP fills on the exchange: on restart step 3 books it. The stop was still resting while the bot was down. It cannot act on a flat position.
-- Bot down, stop fires: step 3, TP cancelled in cleanup.
-- Bot down, customer closes by hand: same as 2(d), bounded by cancel-on-sight.
-- Binance down at placement time: the TP is placed after the stop is confirmed. A failed placement is not an error for the trade: the stop protects, the trade runs without the resting target, and the next pass retries (bounded, e.g. 3 tries, then attention `tp_order_unavailable`, no change to the trade).
-
-## 7. Existing trades opened before the setting is switched
-
-Proposed rule (not run, no migration is written here):
-- The setting only decides trades opened AFTER it is on. A trade that has no resting-order row when the setting is switched on is left to its current mechanism (the polled layer, or stop only). This matches the Card N rule: an open trade follows its stored state, configuration decides only trades that have nothing stored yet.
-- Switching the setting OFF while a resting order exists: the order is not cancelled by the switch. The trade keeps its stored TP row and the order stays until the trade closes. Cancelling it would be a silent change of an open trade's plan. The owner can cancel it by closing the trade.
-- No database migration is needed if the row is stored in the existing take-profit rows table with a new `kind` value. If the implementation needs a new column, it ships as an additive migration the owner runs himself, after the open trade closes.
-
-## 8. Interaction with take_profit.py layers
-
-Today: `take_profit.py` holds presets (default `example_five_step`, Card N adds `full_close_1r`). `take_profit_run.py` polls and acts through market orders.
-
-Combination table:
-
-| Resting setting | Polled preset | Result |
+| Parameter | Value | Note |
 |---|---|---|
-| OFF (default) | any | Today's behaviour. Nothing new. |
-| ON | `example_five_step` | REFUSED at start-up. A five-step ladder sends partial reduce-only market orders for part of the position. A resting order for the whole position would compete with those parts for the same units. |
-| ON | `full_close_1r` | REFUSED at start-up. Both aim at a full close at 1R and would race. |
-| ON | no preset (layer off) | ALLOWED. Only the resting order manages the target. |
+| algoType | CONDITIONAL | fixed |
+| symbol | the account's symbol | |
+| side | SELL for a long, BUY for a short | the closing side |
+| type | TAKE_PROFIT_MARKET | |
+| triggerPrice | target rounded as in section 1.2 | |
+| closePosition | true | quote on S1: "Close-All, used with STOP_MARKET or TAKE_PROFIT_MARKET" (documented, quoted from the card) |
+| workingType | see section 2 | |
+| priceProtect | see section 2 | |
+| clientAlgoId | the bot's deterministic id (1.3) | |
+| quantity | NOT sent | closePosition is sized by Binance at trigger time |
+| reduceOnly | NOT sent | closePosition and reduceOnly cannot be combined (not verified on the page, search summary; the existing code already avoids the combination, `venue.py` 941 and 959) |
 
-The check runs once at start-up and again in the config validator, with a plain log line and a refusal to start the layer. It never changes a setting. Per-trade rule: a trade that owns a resting-order row is skipped by `manage_live` (the polled layer ignores it).
+Because no quantity is sent, the step-size rounding problem (for example a 0.04 position in 0.01 steps) does not arise. The same is already true of the stop (`closePosition`, `venue.py` 941).
 
-The profit lock (item 4) is compatible. Strategy exits (EMA cross, Donchian channel) still call `execute_exit` and cancel both orders through the close path. If a strategy exit and the TP fill meet, the stop cancel and cleanup are idempotent.
+### 1.1 How the stop is placed today, and how the target reuses that path
 
-## 9. Test plan
+`venue.py` `place_protection` (932):
 
-### 9.1 Unit tests with mutations (fake exchange `tests/fake_binance.py`)
+- builds `base_params = {"stopLossPrice": trigger, "workingType": "MARK_PRICE", "clientOrderId": client_id}` where `trigger = self.round_stop(stop_price, side=side)` (933 to 934);
+- first attempt: `client.create_order(symbol, "market", stop_side, None, None, {**base_params, "closePosition": True})` (about 941), stored as kind `KIND_FUTURES_CLOSE`;
+- fallback only when the failure allows it (`may_fall_back_to_reduce_only`): the same call with `reduceOnly` and the exchange-confirmed position size (about 959), stored as `KIND_FUTURES_REDUCE`;
+- ccxt 4.5.88 turns `stopLossPrice` into the Algo endpoint call; the order is then listed as a conditional order (`trigger: True`).
 
-Each test must fail under its mutation; the mutation is temporary and never committed.
+The take-profit reuses this path with one new venue method, `place_take_profit`, that:
 
-| Test | Mutation that must fail it |
-|---|---|
-| TP placed once, after the stop is confirmed, price at entry plus R (long) and minus R (short) | place before the stop is confirmed; flip the short sign |
-| TP quantity equals the whole position, `reduceOnly` true, type LIMIT, GTC | drop `reduceOnly`; use `trade.quantity` when the exchange position is smaller |
-| `_cleanup_stale` keeps the TP id | remove the id from `keep` |
-| TP fill closes the trade, cancels the stop, leaves no bot order, pnl counted once | skip the stop cancel; double count the filled part |
-| Stop fill cancels the TP order | skip `_clear_leftover_orders` |
-| Same-round TP and stop: one close only, reason follows the fills | always use the stop reason |
-| Partial TP fill: stop stays `closePosition`, remaining read from the exchange, rows consistent with `_expected_remaining` | count planned instead of filled |
-| Hand close leaves orders, recovery cancels them, new position by hand not reduced | remove cancel-on-sight |
-| Restart with TP missing re-places it by the same id, no duplicate | non-deterministic id |
-| Setting OFF: nothing is placed, behaviour byte-identical to today | default switched on |
-| Setting ON with a polled preset: start-up refuses | remove the check |
-| No order the bot places has `reduceOnly` false except the entry | place the TP without `reduceOnly` |
+- builds `{"takeProfitPrice": trigger, "workingType": <section 2>, "clientOrderId": client_id}` (ccxt's parameter name for a take-profit trigger; **must be proven on demo** that ccxt 4.5.88 maps it to `TAKE_PROFIT_MARKET` on the algo endpoint with `closePosition`);
+- calls `create_order(symbol, "market", tp_side, None, None, {**base_params, "closePosition": True})`;
+- has NO reduce-only fallback. If `closePosition` is refused, the take-profit is not placed (section 7). A fallback with a quantity would bring the step problem back and a reduce-only conditional order that survives the position is still a hazard.
 
-### 9.2 Fake-exchange scenario list (items 2, 3, 6)
+Read-back and cancel use existing methods:
 
-Needs a small addition to `FakeBinance`: a resting regular LIMIT order that fills when `move_price` crosses it, a partial fill by configured fraction, an option to refuse a reduce-only order that exceeds the position, and a switch that cancels or keeps the LIMIT when the position goes flat (so both Binance behaviours are covered until the demo decides).
+- `list_open_bot_orders` (`venue.py` 1022) already lists conditional orders (`{"trigger": True}`) and regular orders, filtered by the bot prefix (`_bot_owned`, 373);
+- `cancel_by_client_id(cid, conditional=True)` (576) cancels by id and treats "order not found" as success;
+- a `get_take_profit` read, like `get_protection` (1004), returns state, trigger, side, closePosition and workingType for the "match" test in section 6.
 
-Scenarios:
-1. TP fills first.
-2. Stop fills first.
-3. Both in the same round.
-4. Closed by hand, then a new hand position on the same symbol.
-5. TP partial 30 percent, then price returns to the stop.
-6. TP partial 30 percent, then the rest fills.
-7. Restart with TP resting; restart with TP missing; restart with trade closed and a TP still on the book; restart with position flat and both orders on the book.
-8. TP placement rejected (-2022 and a network error), three retries then attention.
-9. Exchange cancels the TP by itself (priority rule S4): the bot re-places once, then attention.
+### 1.2 Trigger rounding
 
-### 9.3 DEMO script the owner runs himself
+The target must never trigger EARLIER than 1R and, by the owner's rule, never BELOW 1R in value:
 
-File to create in the implementation card: `ops/testnet/check_resting_take_profit.py`, in the style of `ops/testnet/check_multi_position.py`. The owner exports his own demo keys in his own shell. Claude never sees a key and never runs the script. The script prints its steps and never prints a key or a signature. It places real DEMO orders only, refuses to run against live endpoints, and cleans up after itself.
+- long: the target is above the entry and the order is a sell. Round the trigger UP to the next tick (`ceil_to_step(target, tick)`), so the trigger is never below 1R.
+- short: the target is below the entry and the order is a buy. Round the trigger DOWN (`floor_to_step`), the mirror.
 
-Steps and exact pass conditions:
+The stop does the opposite for risk reasons (`round_stop`, `venue.py` 522: a long's stop rounds up, a short's rounds down, so realised risk is never larger). A new `round_target` sits beside it. One tick of rounding can only make the target slightly harder to reach, never easier. The tick comes from `_require_ready()` rules as for the stop.
 
-| Step | Pass condition |
-|---|---|
-| P1 Open a small demo long, confirm stop | stop is on the Algo list with `closePosition` true |
-| P2 Place the TP LIMIT reduce-only GTC at entry plus R for the whole position | order status `NEW`, `reduceOnly` true, price on the tick, accepted with the stop present (answers item 1) |
-| P3 Move the demo price through the target (limit the demo market with a counter order if needed) | TP status `FILLED`, position 0 |
-| P4 After P3, read the stop | stop is gone by Binance itself, or still present; record which (answers the unverified claim (a)) |
-| P5 Bot cancels leftovers | open bot orders list empty, position 0 |
-| P6 Repeat P1 and P2, then let the stop fire first | TP order is cancelled by Binance, or stays; record which (answers item 2b) |
-| P7 Repeat P1 and P2, then close by hand | both orders remain until the bot cleans up; record that the LIMIT stays reduce-only |
-| P8 Repeat P1 and P2, touch the target by one tick and reverse | record whether the LIMIT filled, partly filled or stayed (answers the unverified claim (b)); record the fee class from the fill |
-| P9 Partial fill: place a TP for the whole position and a counter order of half the size at the target | filled part equals the counter size, stop remains `closePosition`, remaining equals half |
-| P10 Reduce-only above position: place the TP with a quantity above the position | record the exchange reply (-2022 or accepted and trimmed) |
-| P11 Read the fills | `commission`, `commissionAsset` and the maker flag present on each fill |
+### 1.3 Client id scheme
 
-The script ends with one line per step: `PASS` or `FAIL` plus the recorded observation. Any `FAIL` blocks the implementation.
+`lifecycle.tp_client_id` (137) builds ids with role letter `t` for the polled layer's market parts. The resting target needs a distinct, deterministic id so a retry finds it with `find_order` first and never duplicates it. Proposal: a new role word in `client_id(trade, "target", attempt)`, same hash base as the stop id, with a different role letter, so `_bot_owned` still matches by prefix and no existing id can collide. The final character set and length must satisfy Binance's client id rules (not verified on the page; the existing ids already pass).
 
-## 10. Remaining risks, ranked
+### 1.4 Old argument removed
 
-1. **Hand-opened position after a hand close, before cleanup.** A reduce-only LIMIT left on the book can reduce a NEW position the customer opens on the same symbol. Bounded by cancel-on-sight in the recovery round, window up to 15 seconds. Highest because it touches the customer's own money.
-2. **Unverified exchange behaviour when stop and LIMIT meet.** What Binance does with the resting LIMIT when the stop fires, and whether it accepts the pair at all, is not documented on the pages found. The demo decides. If it does not accept the pair, this design does not ship.
-3. **`_cleanup_stale` cancelling the TP every cycle** if the keep set is not extended. Silent: the feature would appear to work and never fill. Covered by a mutation test.
-4. **Touch versus trade-through.** A price that only touches 1R may not fill a resting LIMIT, and the price can reverse to the stop. In that case the trade ends at the stop although the chart showed 1R. A polled market close (today) acts when the price is seen at the target. The owner trades off a guaranteed price against a guaranteed fill. See "Unverified statements" (b).
-5. **Stop-cancel-before-close window** in `execute_exit` (Card N finding): the stop is cancelled before the close order. For the resting order the close is the exchange's own fill, so the window is not created by this feature. It remains for every strategy exit and is not changed here.
-6. **Partial fill bookkeeping.** `_expected_remaining` counts only `filled` rows. Option A touches a money-path function.
-7. **Order loss by exchange priority rules** (S4): a reduce-only order may be cancelled by Binance. The bot must re-place once and then raise attention.
-8. **Fee class surprise** when the order is marketable on arrival (late placement). The real fee is read, so no error, but the cost differs from a maker fill.
-9. **Placement failure.** The stop protects; the trade simply has no target. Low impact.
-10. **Polling latency** after a fill: up to one poll interval of clutter, no money exposure.
+Revision 1 argued that TAKE_PROFIT_MARKET was unsuitable. That argument is deleted. The owner's decision stands: a trigger realises profit on a touch.
 
----
+## 2. workingType and priceProtect
 
-## Unverified statements (owner correction)
+**workingType**
 
-**(a) "USDT-M futures has no way to link a TP order and a stop order so one cancels the other."**
-- Checked: the New Order page (S1), the New Algo Order page (S2), the order types in S5, and the old developer thread https://dev.binance.vision/t/binance-futures-oco-order-or-sl-tp/5460. The pages list `closePosition` and `reduceOnly` but no OCO type or linking parameter for USDT-M futures.
-- Status: **not verified, must be proven on demo.** Absence from a page is not proof of absence in the product. The Binance app itself offers a "TP/SL" feature for a position. Whether that is a linked pair at the API level, and whether it can be placed through the API, is not stated on the pages found.
-- Design consequence: this document assumes NO link. The bot cancels the leftover itself (item 2). If a link exists, it can only reduce risk and the bot's cancel stays as the second line.
+- MARK_PRICE: the exchange's fair-value index. It moves smoothly and ignores a single odd trade. The stop uses it today (`venue.py` 934). A wick on the last price that the mark price does not follow will NOT trigger an order working on MARK_PRICE.
+- CONTRACT_PRICE (last traded price): follows every trade, so it triggers on any wick that reaches the level. The research behind this feature measured the target against candle highs and lows, which are last-price values. A target on CONTRACT_PRICE matches that measurement. The cost is that one thin, odd trade can trigger the order, and the fill is still a market order at whatever the book then offers.
 
-**(b) When a resting reduce-only LIMIT fills: touch only, or trade-through only.**
-- The order types FAQ (S5) says a buy limit fills at or below its price and a sell limit at or above, with price priority. It does not say whether the price merely touching the level fills the order, nor how queue position works at that level.
-- Status: **not verified, must be proven on demo** (step P8).
-- General exchange behaviour (not Binance documentation): orders at a price level fill in time order. An order at the exact touched price fills only after the orders ahead of it at that price. If the market touches 1R, trades once and moves away, an order late in the queue may get no fill or a partial one. An order priced one tick inside the touched level fills first. Treat this as a hypothesis the demo must test, not a fact.
-- Practical effect on a 1R target: a trade can reach the exact 1R price on the chart and not fill. If it then reverses to the stop, the result is a full loss where a polled market close at the target would have banked 1R. A trade can also fill only in part at 1R and keep the rest under the stop. Expect fewer full 1R fills than the chart suggests. The size of this effect is unknown until measured on demo, and no figure for it is given here. A mitigation to evaluate later: place the LIMIT one tick inside the target. It costs one tick per winning trade and raises the fill chance. Not part of this design.
-- Unfilled part after touch and reverse: the order simply keeps resting at its price (GTC). It fills later if the price returns. The stop still protects the position. The leftover is cancelled by the close path (item 2).
+Recommendation (owner decides): **target on CONTRACT_PRICE, stop unchanged on MARK_PRICE.** Reason: the target exists to catch the touch the research counted, and the mark price may never show a wick the last price made. The stop keeps MARK_PRICE because it is the protective order and a spurious trigger on a thin trade costs a real loss. Using two reference prices means the two orders can disagree for a moment; that cannot create an unprotected state because each order is independent and `closePosition` cannot open a position.
 
-**Fee class for the fill.** Maker when the order rests before it trades, taker for any part that executes on arrival (documented S6). The bot does not assume a rate. It reads `commission`, `commissionAsset` and the maker flag from each fill through `fills_fee_quote` (`venue.py` 432) and stores `exit_fee_quote`. The demo step P11 proves the fields exist on the fill the bot receives.
+Tags: the existence of both values: documented (search summary of S1, not verified on the page). Which one triggers a TAKE_PROFIT_MARKET at a touch, and the exact behaviour at equality (price exactly on the trigger): **must be proven on demo** (section 13, step D7).
 
----
+**priceProtect**
+
+- What it does (card wording of S1): for STOP_MARKET or TAKE_PROFIT_MARKET, the order is only triggered when MARK_PRICE and CONTRACT_PRICE are within the symbol's `triggerProtect` (from exchangeInfo) of each other.
+- Effect: in a fast move where last price and mark price diverge by more than the protection band, an order with `priceProtect=true` waits instead of firing.
+- Recommendation: **`priceProtect=false` for the target** (the Binance default per the search summary, not verified). A protected target could fail to fire in the very spike that touched 1R. Leave the stop as it is today (the existing call does not set it). Whether the existing stop call needs it is out of scope.
+- Tag: must be proven on demo (step D8 records whether `priceProtect` is accepted and returned on read-back).
+
+**Not used:** the `GTE_GTC` time in force that users mention in developer-forum threads (reported by users). It is not in the official documentation, so it is never sent.
+
+## 3. Two closePosition orders on one position
+
+The stop and the take-profit both carry `closePosition=true` on the same symbol and position.
+
+- Whether Binance accepts a second `closePosition` conditional order on the same side or position: **must be proven on demo.** The algo page does not say (search summary found no statement).
+- What happens to the other order when one fills: **must be proven on demo.** The page does not state that the other is cancelled, or that it is kept. Users report leftovers (reported by users). The design assumes it is kept.
+- Correction of revision 1: revision 1 said Binance "rejects closePosition triggers with no position, documented S1". The page does not state this. That sentence is **withdrawn** and the statement is downgraded to **must be proven on demo.** Nothing in this design depends on it.
+
+What the demo must record (section 13, steps D2 to D6):
+1. Whether the second `closePosition` order is accepted, rejected (code and message), or replaces the first.
+2. After the stop fires: state of the target (open, cancelled, expired, rejected), and the reverse.
+3. After a hand close: state of both.
+4. After a hand close and a NEW hand-opened position on the same symbol: whether the surviving order triggers against the new position when its trigger is reached (this is the hazard of section 5).
+5. Whether the order list shows both orders and their `closePosition` flag.
+
+If the exchange refuses two `closePosition` orders, this design does not ship: a reduce-only quantity order would be the only alternative and that is a separate design.
+
+## 4. Orders that would trigger at once
+
+Errors (S2, quoted from the card, page not re-read): -2021 "Order would immediately trigger" and -4142 "REJECT: take profit or stop order will be triggered immediately". Meaning (read from the names, not verified on demo): the trigger is already at or beyond the market for the workingType's reference price.
+
+**Rule.** If the take-profit cannot be placed because the price is already at or beyond the target, the bot closes the position at market through the existing exit path, `lifecycle.execute_exit(reason="take_profit_immediate")`, a distinct close reason. The trade is booked once, by the normal close path.
+
+Two ways the rule is reached, both lead to the same action:
+1. Pre-check before the call: read the reference price for the chosen workingType. Long: if price >= trigger. Short: if price <= trigger.
+2. Reaction to the exchange: -2021 or -4142 on the placement call.
+
+Cases:
+
+| Case | Long | Short |
+|---|---|---|
+| Target not yet reached, normal | place the order | place the order |
+| Price beyond the target after an outage or a late placement | price >= trigger: close at market, reason `take_profit_immediate` | price <= trigger: same |
+| Price exactly on the trigger | treated as reached (>= / <=). What Binance does at equality is **must be proven on demo** (D7); the pre-check makes the bot independent of it | same |
+| Price moves through the target between the pre-check and the call | the call returns -2021 or -4142: same close | same |
+| Close at market also fails | `execute_exit` returns "deferred": the trade stays `closing`, the stop is re-placed by `reconcile_trade` (see section 11) | same |
+
+Booked once: the trade status change is a compare-and-swap in `execute_exit` (`lifecycle.py` 1026), the exit order has a deterministic client id with `find_order` first, and a second caller gets "busy". If a take-profit order had somehow been placed before the close, `_clear_leftover_orders` (1007) cancels it.
+
+**Conditional order limit, error -4045 "Reach max stop order limit".** The bot holds at most these conditional orders per symbol: 1 stop, 1 take-profit, and a THIRD for a moment during a stop move, because `move_stop` (`lifecycle.py` 1247) places the new stop first, verifies it, and only then cancels the old one. So the peak is 3 per symbol and 2 at rest. **The numeric limit is not verified**: no Binance page found states it. Consequences at the limit:
+- take-profit placement hits -4045: placement failure rule (section 7), the stop stays.
+- stop replacement hits -4045 because the take-profit holds a slot: `move_stop` already cancels the NEW id on failure and keeps the old stop (`lifecycle.py` 1313 and 1328). The stop stays at its old price. The profit lock or a breakeven move would silently not happen. The demo records the limit (D11). The implementation card must log this case with its own reason.
+
+## 5. Leftover orders are the main hazard
+
+A `closePosition` conditional order left on the book after its trade ended closes WHATEVER position then exists on that symbol when its trigger is reached, including a position the customer opened by hand. That is worse than a reduce-only limit. Binance does not document an automatic cancel of the other order when the position closes (not verified). Users report leftovers (reported by users).
+
+Design:
+
+1. **Cancel by id after every close of any kind**: take-profit, stop, strategy exit, emergency exit, hand close. The existing close path does this once per close: `_clear_leftover_orders` (`lifecycle.py` 1007 to 1013) cancels EVERY bot-prefixed order on the symbol, and it is called from `_finalize` and `finalize_exchange_close` (987). The step is best effort today (a failure is logged and never stops the close). For this feature a failed cleanup must set attention and be retried (below), not only be logged.
+2. **Cancel on sight**: every round, for every account that has the setting on, list the open bot orders. Any bot-prefixed conditional order that no OPEN trade of that account owns is cancelled and logged with `leftover_cancelled`. The customer's own orders are never touched (`_bot_owned`, `venue.py` 373).
+3. **Cancel before every new entry**: the existing pre-entry check (`lifecycle.py` about 232 to 250) cancels stale bot orders and refuses entry when a position exists. Kept as is.
+4. **Read back to confirm**: after each cancel, list the open bot orders again. A cancel counts as done only when the list no longer shows the id.
+
+**Longest time a leftover can exist.** Correction of revision 1, which said about 15 seconds. What the code does:
+- `scheduler.run_recovery_forever` (301 to 312) sleeps `RECOVERY_INTERVAL_SECONDS` (default 15, `config.py` 342 and 695) between rounds.
+- But `recover_once` (235 to 252) visits only accounts with live trades that are NOT "open with a verified stop": a healthy open trade is skipped, and an account with no open trade is not visited at all.
+- A healthy open trade is visited by the poll loop, `POLL_INTERVAL_SECONDS` default 300 (`config.py` 652).
+- Therefore, after an exchange-side event the bot did not itself cause (the stop fired, the target fired, the customer closed by hand) the bot can learn of it only at the next POLL round, up to about 300 seconds plus the round's own duration. During that time the surviving `closePosition` order can act on a new position.
+- Closes the bot performs itself are cleaned in the same call, so a leftover exists for seconds there.
+
+To reach the stated 15 seconds the implementation card would have to add the invariant check (section 6) to the recovery loop and make `recover_once` also visit healthy open trades and accounts that may hold leftovers when the setting is on. That is more exchange calls per round and must be costed: one open-orders call per account per symbol every 15 seconds.
+
+**What would shorten it further:** the user data stream (`ORDER_TRADE_UPDATE` and the algo order update event, which exists as a separate event per a search result, not verified). It would tell the bot at once when an order fills or the position changes. It needs a listen key, keepalive and reconnect handling and is a large addition. **Recommendation for the first version: do not build it.** Use the 15 second recovery check. State the residual window (up to 15 seconds plus the round) to the owner.
+
+**What this does not remove:** a hand close followed within the window by a hand-opened position on the same symbol and a trigger reached inside the same window. The probability is low and the consequence is a closed position the customer did not ask to close. It is the top risk in section 15.
+
+## 6. Every-round invariant check (new)
+
+Each round, for each open live trade of an account with the setting on, read the open bot orders and the exchange position. Then:
+
+1. **Stop**: must exist and match.
+2. **Take-profit**: if the setting is on and the trade has a target row, it must exist and match. If the trade has no target row, no take-profit order may exist.
+3. **Leftover scan**: any other bot-prefixed order is cancelled (section 5).
+
+"Match" means ALL of:
+- client id equals the deterministic id for the trade and attempt;
+- type equals STOP_MARKET (stop) or TAKE_PROFIT_MARKET (target);
+- `closePosition` is true (or, for a stop of kind `KIND_FUTURES_REDUCE`, reduce-only with the exchange position size);
+- side is the closing side of the trade;
+- trigger price within one tick of the stored trigger;
+- `workingType` equals the stored value;
+- state is open, not triggered, cancelled or expired.
+
+Repair rules:
+- A missing or wrong order is repaired by its deterministic id: `find_order` first, then place. Each repair is logged with the reason (`missing`, `wrong_trigger`, `wrong_type`, `wrong_side`).
+- **The stop has priority.** A take-profit is never placed or repaired while the stop is missing or unconfirmed. The stop repair path already exists (`reconcile_trade`, `lifecycle.py` 1352).
+- A wrong take-profit is cancelled by id, read back, and re-placed. Never two at once.
+- Limit: 3 repair attempts for the take-profit over 3 consecutive rounds (the number is a proposal, the owner may change it). After that the trade gets attention reason `take_profit_unavailable`, the repair stops, and the owner is alerted (Telegram, existing path). The trade keeps its stop.
+- A failed check read (network or Binance error) is not a finding: it is logged and the next round retries. Two consecutive unreadable rounds set attention `orders_unreadable`.
+
+**Guaranteed by this check:** a missing stop or target is noticed within one check round; a wrong trigger or type is noticed; the order of operations (stop first); a leftover is cancelled and verified by read-back at the next round.
+**Not guaranteed:** the check runs only when the bot runs; between rounds the exchange can change; the read can be wrong or late; it cannot make Binance honour the documented behaviour.
+
+## 7. Placement failure rule
+
+If the take-profit cannot be placed after N tries, the trade keeps its stop, attention is set with the reason `take_profit_unavailable`, and the owner is alerted.
+
+Proposal: N = 3, one try per round (15 seconds apart when the recovery loop runs the check, 300 seconds otherwise).
+
+Two options for what then happens to the trade. The owner decides:
+
+| Option | What happens | Cost |
+|---|---|---|
+| A. Keep the trade | Runs on its stop only, with no target. The strategy's own exit still applies. | The trade can give back the 1R it would have banked. The owner is alerted and may act by hand. No forced loss or fee. |
+| B. Close the trade | Close at market through `execute_exit(reason="take_profit_unavailable")`. | Certain taker fee and slippage on a trade that may have run well. It also hits `execute_exit`'s stop-cancel-before-close sequence (section 11). Removes the "no target" state. |
+
+Not chosen here. No default is proposed beyond A being the lower-action choice.
+
+## 8. Interactions that change with the new type
+
+- **`_cleanup_stale` (`lifecycle.py` 1454 to 1466)** keeps only the current stop id (`keep = {client_id(trade, "stop", ...)}`) and cancels every other bot-prefixed order. It would cancel the take-profit every cycle. The implementation card adds the target id to `keep` when the setting is on and the trade has a target row. A mutation that removes it must fail a test.
+- **`move_stop` (1247)** places the new stop, verifies it, then cancels the old stop by id (1313, 1328, 1334). It never cancels or duplicates the target, because the target id is a separate id. It briefly adds a third conditional order (section 4).
+- **Profit lock `PROFIT_LOCK_R` (`config.py` 479 to 483, `trader._live_profit_lock` 2244)** moves the stop through `move_stop`. Compatible, as before. A lock above 1R never triggers because the trade closes at 1R first.
+- **Take-profit stop actions (breakeven, trail)** belong to the polled layer only. With a target row the polled layer is off for that trade, so they do not run.
+- **Polled layer off for a trade with a target row**: `manage_live` skips it. Refusal table in section 12.
+- **`_expected_remaining` (`take_profit_run.py` 108) and Card M's `partial_figures`.** The whole position closes through ONE conditional fill and the trade closes through the normal close path. No take-profit part row is written, so `_expected_remaining` equals the stored quantity until the trade is terminal, and `partial_figures` returns None (no filled row), so Card M's display shows today's figures. At close the trade is terminal and the partial display is not used.
+- **The old partial-fill section is removed.** What can still happen: the market order Binance sends at trigger fills in several parts on a thin book. The bot books it as it books any market exit: `_finalize` takes the exchange's exit fills since opening, capped at the original quantity (`lifecycle.py` 932), sums them into `exit_price` (average) and `pnl`, and a part that is still open after the first read keeps the trade `closing` until the next pass (the existing "deferred" behaviour in `execute_exit`). Because the order is `closePosition`, Binance sizes it to what is left, so the stop and target never need a new quantity.
+
+## 9. Accounting after a take-profit-market fill
+
+The fill is a **taker** fill (a market order). No maker rebate.
+
+Using the existing close path, as for any exchange-side close (`finalize_exchange_close`, `lifecycle.py` 987, then `_finalize` 932):
+- **exit price**: average of the account's exit fills (`venue.realized_exit`, 1046).
+- **exit fee**: read from the account's own fills (`venue.fills_fee_quote`, 432), stored in `exit_fee_quote`, in the commission asset converted by the existing `fee_value` (BNB handling). Never assumed. The fee rate is not stated in the design.
+- **funding**: `funding_quote`, separate, as today.
+- **pnl**: gross, from the exchange fills, parts counted once (Card M audit). Fees are separate columns.
+- **close_reason**: `take_profit_market` when the target order's final read shows it triggered or filled; otherwise the existing `exchange_stop_triggered` or `closed_on_exchange` logic. How the close path tells them apart: it reads the final state of the target by id (like `cancel_protection` returns the final state of the stop, 1038), so the implementation card adds a `get_take_profit` read before the cleanup.
+- **exit_order_id**: the algo order's resulting market order id when the read returns it; the target's client id otherwise. Must be proven on demo which field is returned (D9).
+- **live_slot**: freed, the status is terminal.
+- **Telegram**: one exit line "Exited ... (take profit)" through the existing exit message with the new reason text.
+- **give-back alert**: per unit R, no change.
+
+## 10. Re-entry after a take-profit close
+
+From the Card N audit (item d, tests in `tests/test_full_close_preset.py`; Card N's PR is not open yet, so this is "from the Card N branch, pending its PR"):
+
+- After a take-profit close (a reason other than `stop_loss`) no cooldown applies. `strategy_guards.evaluate` counts only `close_reason == "stop_loss"` (`strategy_guards.py` 209, constant `STOP_REASON`). The guards are also "off" by default, so the cooldown reads are inactive unless the owner's server sets them to "enforce". **The owner's server environment values were NOT read.**
+- EMA: the crossover signal persists while its candle is the latest. The bot opens a new trade at once on the same signal in the next round (shown by test).
+- Donchian and RSI: the signal is the last CLOSED candle, valid for the whole next candle and inside the entry window of `NEW_STRATEGY_ENTRY_WINDOW_MINUTES` (10). After a take-profit close inside that window, the bot opens again on the same candle (shown by test). The Donchian stop cooldown (`donchian_stop_cooldown_hours`, default 4.0, `config.py` about 519 and 530) counts only `stop_loss`. The EMA cooldown (`ema_stop_cooldown_hours`, default 0.0 = off, about 463 and 474) likewise.
+
+Rule the bot needs: after a take-profit close it waits for a FRESH strategy signal and does not buy again on the signal that opened the closed trade. Proposal:
+- Store the signal identity on the trade when it opens (strategy id, side, and the signal candle's open time). Column or an existing JSON field; if a column is needed it ships as an additive migration the owner runs himself.
+- After a close with reason `take_profit_market` or `take_profit_immediate`, the entry gate refuses a signal whose identity equals the stored one. A signal with a different candle time passes.
+- Where it lives: next to the cooldown in `strategy_guards.evaluate` (`strategy_guards.py` 177), as a new hit type that is ON whenever the resting-target setting is on, and not subject to the guards' off/observe/enforce mode (otherwise it would be silently off by default). The entry calls in `trader.py` consult `evaluate` already. The exact hook is for the implementation card.
+- Test: for EMA, Donchian and RSI, a take-profit close followed by the same still-valid signal gives no new trade, and a fresh signal gives one. A mutation that drops the identity check must fail.
+
+## 11. The stop-cancelled-before-close finding
+
+File and lines read: `src/mba_bot/lifecycle.py`, function `execute_exit`.
+
+```
+1033  # -- 1. take the protective stop out of play, and learn if it already ran
+1036      stop_cid = client_id(trade, "stop", trade.protection_attempt or 1)
+1038      final = await venue.cancel_protection(kind=..., client_id=stop_cid)
+1045      final = None  # Futures: reduceOnly makes the exit safe regardless
+1047  # -- 2. exchange truth
+1055      remaining = min(abs(signed), trade.quantity)
+1072  # -- 3. the exit order, deterministic and idempotent
+```
+
+The sequence: the stop is cancelled (1038) and a Futures cancel failure is ignored (1045), then the position is read (1047 to 1055), then the exit order is sent (1072 onward). If the exit order then fails or is only partly filled, the function returns "deferred", the trade stays `closing` and the position has no stop until `reconcile_trade` re-places it (about two passes, Card N finding).
+
+Is the new take-profit path affected? Two cases:
+- **A take-profit trigger by Binance**: not affected. Binance, not `execute_exit`, sends the market order. The stop is cancelled afterwards by the close path.
+- **A strategy exit or the `take_profit_immediate` close** goes through `execute_exit` and has the same window as every other exit. Line 1038 cancels only the stop id, so the take-profit order stays on the book during the window. That helps (a `closePosition` target is still live) and hurts (it is still live after the exit order fills, until `_clear_leftover_orders` runs, seconds).
+
+No change to `execute_exit` is proposed here. **Item for a separate card:** reorder or guard step 1 so the stop is cancelled only after the exit order is confirmed, or re-place the stop at once when the exit is deferred.
+
+## 12. Existing trades and the setting
+
+Stored-state rule (kept): a trade follows the plan stored when it opened. The setting decides only trades that have nothing stored.
+- A trade open when the setting is switched ON has no target row: it is left to the polled layer or to its stop only. The bot does not add a target to it.
+- The setting switched OFF while a target order exists: the order is not cancelled by the switch, it stays until the trade closes (cancelled by the close path). Cancelling it would silently change an open trade's plan. The every-round check keeps validating a trade that owns a target row whatever the setting says now.
+- No migration for the order itself. A new column (signal identity, section 10) would be an additive migration run by the owner after the open trade closes.
+
+Combination table (checked at start-up and by the config validator, logged, never changes a setting):
+
+| Resting-target setting | Polled preset | Result |
+|---|---|---|
+| OFF (default) | any | Today's behaviour. |
+| ON | `example_five_step` | REFUSED. The ladder sends partial reduce-only market orders; a `closePosition` order would close what the ladder is managing. |
+| ON | `full_close_1r` (Card N) | REFUSED. Both aim at a full close at 1R and would race. |
+| ON | polled layer off | ALLOWED. Only the target manages the exit. |
+
+## 13. Demo script (not written now)
+
+File to create in the implementation card: `ops/testnet/check_resting_take_profit.py`, in the style of `ops/testnet/check_multi_position.py`. The owner types his own demo keys in his own shell. Claude never sees a key and never runs anything with a key. The script refuses to run against live endpoints, prints no key or signature, uses the smallest demo size, and cancels its own orders at the end. One line per step: PASS or FAIL plus the recorded observation. Any FAIL blocks the implementation.
+
+| Step | Action | PASS condition and what is recorded |
+|---|---|---|
+| D1 | Open a small demo long, place the stop (`closePosition`, MARK_PRICE) | stop listed as conditional, `closePosition` true |
+| D2 | Place the TAKE_PROFIT_MARKET target (`closePosition`) | accepted, listed with its id; records whether the second `closePosition` order was accepted, the reply and any error code |
+| D3 | Fire the stop (move the demo price through it) | position 0; records the state of the target afterwards (open, cancelled, expired) |
+| D4 | Repeat D1, D2, fire the target | position 0; records the state of the stop afterwards |
+| D5 | Repeat D1, D2, close by hand | records whether each order remains |
+| D6 | After D5 with a leftover, open a NEW small hand position, move the price to the leftover's trigger | records whether the leftover closes the new position (the hazard of section 5). The bot's cancel-on-sight must remove it first in the full test |
+| D7 | Place the target with the trigger on the wrong side of the price, once for each workingType | records -2021 or -4142 or acceptance, with the exact message; records whether price exactly on the trigger triggers |
+| D8 | Trigger by a touch of the trigger price, once with MARK_PRICE and once with CONTRACT_PRICE; once with `priceProtect=true` | records which reference price triggered, the delay, and whether `priceProtect` blocked it |
+| D9 | Read the resulting market order | records fill price, commission, commission asset, the maker/taker flag (expected taker), the order id field that links the algo order to its fill |
+| D10 | Stop and restart the script with both orders open | both still listed, ids unchanged (orders persist) |
+| D11 | Place conditional orders on one symbol until a limit error | records the count at the first -4045 and its exact message |
+| D12 | `closePosition` with reduce-only fallback not used: place the target with a quantity and `reduceOnly` and `closePosition` together | records the refusal code (confirms they cannot be combined) |
+
+## 14. What is guaranteed and what is not
+
+**Guaranteed (each tied to a check or a test):**
+- The order sequence: the stop is confirmed before the target is placed (test: placing the target with an unconfirmed stop fails; mutation: skip the check).
+- No order the bot places can open or increase a position: the stop and the target are `closePosition` (or the stop's reduce-only fallback), the entry is the only other order (test: assert on every placed order; mutation: drop `closePosition`).
+- Leftovers are cancelled and verified by read-back: at once on every close the bot performs, and within the stated window (section 5) on an exchange-side or hand close (tests 2 and 3 of the fake-exchange list; mutation: remove cancel-on-sight).
+- A missing or wrong stop or target is detected within one check round and repaired by deterministic id, or attention is set and the owner is alerted (invariant check tests).
+- The trade is booked once (compare-and-swap in `execute_exit`, deterministic exit id, a test with the stop and target firing in the same round).
+- A target that would trigger at once never sits on the book: the bot closes through the exit path instead.
+
+**Not guaranteed by any design:**
+- The fill price of a market order: slippage and gaps can fill the target worse than 1R, and in a gap the stop can fill worse than planned.
+- Exchange or network outages: while Binance or the bot is unreachable nothing can be placed, read or cancelled.
+- Profit after fees: a target at 1R is gross; fees and funding are separate and can leave a small net result.
+- That the exchange keeps to its documented behaviour. Several behaviours here are only "must be proven on demo".
+- That no hand-opened position is closed in the leftover window (section 5).
+
+## 15. Remaining risks, ranked
+
+1. **A leftover `closePosition` order acting on a new position.** Window up to about 15 seconds when the check runs in the recovery loop, up to about 300 seconds when it only runs in the poll. Worst consequence: a position the customer opened by hand is closed. Mitigated, not removed. Reduced to seconds only by the user data stream.
+2. **Two `closePosition` orders may not coexist, or may behave unexpectedly when one fills.** Not documented. The demo decides. If they cannot coexist the design does not ship.
+3. **The conditional order limit** (-4045) is unknown. A target that occupies a slot can block a stop move or the profit lock silently.
+4. **`_cleanup_stale` cancelling the target** if its id is not kept. Silent: the feature would look on and never fire. Covered by a mutation test.
+5. **Market fill price at trigger.** Slippage or a gap can fill the target worse than 1R. No design removes it.
+6. **workingType choice.** CONTRACT_PRICE can trigger on one odd trade; MARK_PRICE can miss a wick. The owner chooses, the demo shows the facts.
+7. **The stop-cancelled-before-close window** in `execute_exit` (section 11), for every strategy exit. Not changed here. Separate card.
+8. **Re-entry on the same signal after a take-profit close** unless the rule in section 10 ships with the feature. Today it re-enters at once (shown by test).
+9. **Binance pages not re-read in this revision.** The quotes come from the card. Confirm them before approval.
+10. **Placement failure.** The stop protects. Low money impact.
+
+## Before approval
+
+1. Open S1 and S2 in a browser and confirm the quotes above and the `triggerProtect`/`priceProtect` wording.
+2. Run the demo script (after the implementation card) and attach its output to the approval.
+3. Decide: workingType (section 2), the placement failure option (section 7), and whether the recovery loop may make one extra open-orders call per account per 15 seconds (section 5).
 
 ## Out of scope
 
-Source code, tests, settings, a database migration, the user data stream, a tick-inside placement option, any change to the polled layer, and any deploy or restart. The owner decides when and whether a later card implements this.
+Source code, tests, settings, a database migration, the user data stream, any change to the polled layer or to `execute_exit`, and any deploy or restart. The owner decides when and whether a later card implements this.
