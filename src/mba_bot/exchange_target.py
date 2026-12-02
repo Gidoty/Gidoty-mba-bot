@@ -448,13 +448,35 @@ async def reason_when_flat(ctx, trade: Trade, *, stop_fired: bool) -> str | None
     return None
 
 
+def spared_client_ids(ctx, pair: str | None = None, *, except_trade_id: str | None = None) -> set[str]:
+    """The ids no sweep may ever cancel: the current stop id and the current target id of every non-terminal, non-paper trade of this account on this pair (also the next stop and next target number, which a stop move or
+    a re-placement may have just put on the book before the row records it). A trade that is open on the symbol keeps its protection whatever closed on that symbol a moment ago."""
+    from . import lifecycle
+    from .db import list_open_trades
+
+    want = pair or ctx.venue.pair
+    keep: set[str] = set()
+    for t in list_open_trades(ctx.session, ctx.account.id):
+        if t.is_paper or str(t.id) == except_trade_id or (t.pair or ctx.account.pair) != want:
+            continue  # (the trade being closed is never spared)
+        a = t.protection_attempt or 0
+        keep |= {lifecycle.client_id(t, "stop", a), lifecycle.client_id(t, "stop", a + 1), lifecycle.client_id(t, "entry")}
+        if owns_target(t):
+            n = t.target_seq or 1
+            keep |= {lifecycle.client_id(t, "target", n), lifecycle.client_id(t, "target", n + 1)}
+    return keep
+
+
 async def sweep_leftovers(ctx, trade: Trade) -> str:
-    """Cancel on sight for a trade that is CLOSED (or no longer owns the orders): any bot conditional order on its symbol is cancelled and read back. ONE open-orders call when nothing is there."""
+    """Cancel on sight for a trade that is CLOSED (or no longer owns the orders): any bot conditional order on its symbol is cancelled and read back, EXCEPT the current stop and target ids of a trade that is open on that symbol
+    (spared_client_ids). ONE open-orders call when nothing is there."""
     try:
         orders = await ctx.venue.list_open_conditional_bot_orders()
     except Exception as exc:  # noqa: BLE001
         logger.warning("account %s: leftover sweep could not read the open orders (%s)", ctx.account.id, type(exc).__name__)
         return "unreadable"
+    spare = spared_client_ids(ctx, trade.pair or ctx.account.pair)
+    orders = [o for o in orders if o.client_id not in spare]
     if not orders:
         return "clean"
     ok = await _cancel_and_verify(ctx, [o.client_id for o in orders], why="leftover_after_close")

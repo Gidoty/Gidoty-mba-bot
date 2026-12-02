@@ -785,6 +785,106 @@ def test_a_sweep_that_cannot_cancel_alerts_the_owner(monkeypatch):
     assert any("leftover_not_cancelled" in a for a in alerts())
 
 
+# --- 7b. Card Q: a new trade on the same pair must never meet the leftover sweep ---------------------------------------------------------------------------------------------------------------------------------------
+
+
+def _target_trade_closed_then_new_trade_without_a_plan(monkeypatch):
+    """The reviewer's steps: (1) a target trade closes by its take-profit; (2) a fresh candle opens and a NEW trade opens on the same pair while the setting is off, so it owns no target."""
+    client, settings, account_id = open_direct(monkeypatch)
+    client.move_price(110.0)
+    recover(settings)
+    old = the_trade(account_id)
+    assert old.status == "closed" and old.close_reason == "take_profit_market"
+    off = variant(settings, exchange_take_profit=False)
+    opened_at = old.opened_at if old.opened_at.tzinfo else old.opened_at.replace(tzinfo=timezone.utc)
+
+    async def go():
+        with session_scope(autoflush=False) as session:
+            ctx = live_context(session, account_id, client, off, entries_allowed=True)
+            ctx.now = opened_at + timedelta(hours=2)  # a fresh candle
+            await ctx.venue.prepare()
+            return await lifecycle.open_live_trade(ctx, side="long", quantity=0.5, signal_price=110.0, stop_price=100.0, risk_text="")
+
+    assert asyncio.run(go()) is not None
+    new = the_trade(account_id)
+    assert new.id != old.id and new.status == "open" and new.target_price is None
+    assert len(stops(client)) == 1 and client.position == 0.5
+    return client, settings, account_id, old, new
+
+
+def test_a_new_trade_without_a_plan_keeps_its_stop_when_the_recovery_round_runs_inside_the_sweep_window(monkeypatch):
+    client, settings, account_id, old, new = _target_trade_closed_then_new_trade_without_a_plan(monkeypatch)
+    recover(settings)  # still inside 10 minutes of the close
+    assert len(stops(client)) == 1 and stops(client)[0]["client_id"].endswith(f"s{new.protection_attempt}") and client.position == 0.5
+    recover(settings)
+    assert len(stops(client)) == 1 and the_trade(account_id).status == "open"
+
+
+def test_the_recovery_pass_does_not_even_call_the_sweep_for_a_pair_with_any_open_trade(monkeypatch):
+    """Fix 1 on its own: check_targets_account skips the pair, so sweep_leftovers is never reached."""
+    client, settings, account_id, old, new = _target_trade_closed_then_new_trade_without_a_plan(monkeypatch)
+    calls = []
+    real = exchange_target.sweep_leftovers
+
+    async def spy(ctx, trade):
+        calls.append(trade.id)
+        return await real(ctx, trade)
+
+    monkeypatch.setattr(exchange_target, "sweep_leftovers", spy)
+    recover(settings)
+    assert calls == []
+
+
+def test_the_sweep_itself_never_cancels_the_current_stop_of_a_trade_open_on_the_symbol(monkeypatch):
+    """Fix 2 on its own: sweep_leftovers is called directly for the closed trade while the new trade rests on the same symbol. Its stop is spared; a real leftover next to it is cancelled."""
+    client, settings, account_id, old, new = _target_trade_closed_then_new_trade_without_a_plan(monkeypatch)
+    leftover = "mba" + old.id.replace("-", "")[:24] + "g9"
+    asyncio.run(client.create_order(client.symbol, "market", "sell", None, None, {"takeProfitPrice": 130.0, "workingType": "CONTRACT_PRICE", "clientOrderId": leftover, "closePosition": True}))
+
+    async def go():
+        with session_scope(autoflush=False) as session:
+            ctx = live_context(session, account_id, client, settings)
+            await ctx.venue.prepare(managing=True)
+            return await exchange_target.sweep_leftovers(ctx, session.get(Trade, old.id))
+
+    assert asyncio.run(go()) == "leftover_cancelled"
+    assert [o["client_id"] for o in stops(client)] == [lifecycle.client_id(new, "stop", new.protection_attempt)] and not targets(client) and client.position == 0.5
+
+
+def test_a_second_trade_with_a_target_is_spared_too(monkeypatch):
+    """The spared ids include the target id of an open trade."""
+    client, settings, account_id, old, new = _target_trade_closed_then_new_trade_without_a_plan(monkeypatch)
+    with session_scope() as session:
+        tr = session.get(Trade, new.id)
+        tr.target_price, tr.target_seq, tr.target_state, tr.target_fails = 120.0, 1, "active", 0
+    tcid = lifecycle.client_id(new, "target", 1)
+    asyncio.run(client.create_order(client.symbol, "market", "sell", None, None, {"takeProfitPrice": 120.0, "workingType": "CONTRACT_PRICE", "clientOrderId": tcid, "closePosition": True}))
+
+    async def go():
+        with session_scope(autoflush=False) as session:
+            ctx = live_context(session, account_id, client, settings)
+            await ctx.venue.prepare(managing=True)
+            return await exchange_target.sweep_leftovers(ctx, session.get(Trade, old.id))
+
+    assert asyncio.run(go()) == "clean" and [o["client_id"] for o in targets(client)] == [tcid] and len(stops(client)) == 1
+
+
+def test_the_cleanup_after_a_close_spares_another_trade_open_on_the_symbol(monkeypatch):
+    """Every place that cancels bot orders by symbol: _clear_leftover_orders (close time) spares the ids of another open trade, and never spares the trade being closed."""
+    client, settings, account_id, old, new = _target_trade_closed_then_new_trade_without_a_plan(monkeypatch)
+
+    async def go(closing):
+        with session_scope(autoflush=False) as session:
+            ctx = live_context(session, account_id, client, settings)
+            await ctx.venue.prepare(managing=True)
+            await lifecycle._clear_leftover_orders(ctx, account_id, owns_target=True, closing_trade_id=closing)
+
+    asyncio.run(go(old.id))
+    assert len(stops(client)) == 1 and client.position == 0.5  # the new trade's stop survived the old trade's cleanup
+    asyncio.run(go(new.id))  # the trade being closed is not spared: its own stop goes
+    assert not stops(client)
+
+
 # --- 8. a fresh signal is needed after a take-profit close (design section 10) ---------------------------------------------------------------------------------------------------------------------------------------
 
 

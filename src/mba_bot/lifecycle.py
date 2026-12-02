@@ -1004,7 +1004,7 @@ async def finalize_exchange_close(ctx: LiveContext, trade: Trade, *, reason: str
     was_attention = trade.status == TRADE_ATTENTION or trade.attention_reason is not None
     account_id = _safe_account_id(ctx)
     # Make sure no resting bot order survives to affect a future position.
-    await _clear_leftover_orders(ctx, account_id, owns_target=trade.target_price is not None)
+    await _clear_leftover_orders(ctx, account_id, owns_target=trade.target_price is not None, closing_trade_id=str(trade.id))
     protection = PROTECTION_TRIGGERED if reason == "exchange_stop_triggered" else PROTECTION_CANCELLED
     fallback = trade.target_price if (reason == "take_profit_market" and trade.target_price is not None) else trade.stop_loss_price
     if await _finalize(ctx, trade, reason=reason, fallback_price=fallback, protection=protection):
@@ -1018,33 +1018,38 @@ async def finalize_exchange_close(ctx: LiveContext, trade: Trade, *, reason: str
             await _clear_attention(ctx, trade)
 
 
-async def _clear_leftover_orders(ctx: LiveContext, account_id: str, *, owns_target: bool = False) -> None:
+async def _clear_leftover_orders(ctx: LiveContext, account_id: str, *, owns_target: bool = False, closing_trade_id: str | None = None) -> None:
     """Cancel every bot-prefixed order still resting on the trade's symbol (the customer's own orders are never touched). Best effort: a failure is logged and never stops the close.
     A trade that owned an exchange-held target (a closePosition order that could close a LATER position) is also READ BACK: an order still listed is cancelled once more and, if it is still there, the owner is alerted; the
     recovery loop keeps sweeping that symbol for a few minutes (exchange_target.sweep_leftovers)."""
+    from . import exchange_target
+
+    try:
+        spare = exchange_target.spared_client_ids(ctx, except_trade_id=closing_trade_id)  # another trade open on this symbol keeps its stop and target
+    except Exception:  # noqa: BLE001 - the cleanup of a closed trade's orders is the first duty; an unreadable row must not stop it
+        spare = set()
     try:
         for cid, cond in await ctx.venue.list_open_bot_orders():
-            await ctx.venue.cancel_by_client_id(cid, conditional=cond)
+            if cid not in spare:
+                await ctx.venue.cancel_by_client_id(cid, conditional=cond)
     except Exception:  # noqa: BLE001
         _safe_log("warning", "account %s: could not clear leftover orders after close", account_id)
     if not owns_target:
         return
     left = None
     try:
-        left = await ctx.venue.list_open_bot_orders()
+        left = [x for x in await ctx.venue.list_open_bot_orders() if x[0] not in spare]
         for cid, cond in list(left or []):
             try:
                 await ctx.venue.cancel_by_client_id(cid, conditional=cond)
             except Exception:  # noqa: BLE001
                 _safe_log("warning", "account %s: a leftover order would not cancel", account_id)
         if left:
-            left = await ctx.venue.list_open_bot_orders()
+            left = [x for x in await ctx.venue.list_open_bot_orders() if x[0] not in spare]
     except Exception:  # noqa: BLE001
         _safe_log("warning", "account %s: could not read back the leftover orders after close", account_id)
         left = left or ["unreadable"]
     if left:
-        from . import exchange_target
-
         _safe_log("warning", "account %s: bot order(s) possibly still on the book after the close (leftover_not_cancelled)", account_id)
         try:
             await exchange_target._alert_owner(ctx, "A bot conditional order may still be on the book after a trade closed and could not be cancelled or read back (leftover_not_cancelled). It could close a position opened by hand. Check open orders on Binance and cancel it.")
@@ -1204,7 +1209,7 @@ async def _record_exit(
     protection = PROTECTION_TRIGGERED if stop_executed else PROTECTION_CANCELLED
     if not await _finalize(ctx, trade, reason=reason, fallback_price=price_hint or trade.stop_loss_price, protection=protection):
         return "busy"
-    await _clear_leftover_orders(ctx, _safe_account_id(ctx), owns_target=trade.target_price is not None)  # a stop whose cancel could not be confirmed must not outlive the trade
+    await _clear_leftover_orders(ctx, _safe_account_id(ctx), owns_target=trade.target_price is not None, closing_trade_id=str(trade.id))  # a stop whose cancel could not be confirmed must not outlive the trade
     if not emergency:
         label = {
             "exchange_stop_triggered": "stop-loss triggered at Binance",

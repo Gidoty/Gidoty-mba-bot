@@ -2536,7 +2536,8 @@ async def check_targets_account(session: Session, account: TradingAccount, setti
             select(Trade).where(Trade.account_id == account.id, Trade.status == TRADE_CLOSED, Trade.is_paper.is_(False), Trade.target_price.is_not(None), Trade.closed_at >= since)
         ).all()
     )
-    open_pairs = {(t.pair or account.pair) for t in open_trades}
+    # A pair is swept only when NO open live trade of the account is on it, whether that trade owns a target or not: a new trade on the same pair (no plan, setting off) must never meet the sweep.
+    open_pairs = {(t.pair or account.pair) for t in list_open_trades(session, account.id) if not t.is_paper}
     closed = [t for t in closed if (t.pair or account.pair) not in open_pairs]
     if not open_trades and not closed:
         return
