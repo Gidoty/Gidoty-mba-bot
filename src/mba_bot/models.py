@@ -359,6 +359,12 @@ class Trade(Base):
     # the favourable direction. NULL on a trade opened before this column existed until the first round that manages it (docs/safety/profit_peak_tracking.md). Observation and exit management only: never read when deciding an entry.
     peak_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     trough_price: Mapped[float | None] = mapped_column(Float, nullable=True)  # the worst price reached since the entry (lowest for a long, highest for a short), never better than the entry; observation only (docs/safety/trough_price.md)
+    # The exchange-held 1R take-profit (docs/safety/exchange_take_profit.md). `target_price` is the trigger planned when the trade opened (NULL = the trade owns no target and never gets one). `target_seq` numbers the target's
+    # client ids (a cancelled id is never reused), `target_fails` counts consecutive failed placements, `target_state` is NULL | planned | active | unavailable (take_profit_unavailable: three failed tries, the stop stays, the owner was alerted).
+    target_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    target_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_fails: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_state: Mapped[str | None] = mapped_column(String(24), nullable=True)
     # The slot a LIVE trade holds (0, 1 or 2); NULL for paper. Unique among an account's non-terminal live trades, so the database still limits an account to its slots.
     live_slot: Mapped[int | None] = mapped_column(Integer, nullable=True, default=_default_live_slot)
 
