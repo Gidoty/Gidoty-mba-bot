@@ -12,16 +12,17 @@ import sys
 from dataclasses import dataclass, replace as dc_replace
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session, object_session
 
-from . import take_profit_run, fee_tier, profit_lock, profit_protect, profit_trough, opportunity, account_loss, daily_limit as daily_limit_module, demo as demo_module, donchian_trail, live_multi, reporting, small_capital, donchian, exchange, foreign_orders, kill_switch, leverage as leverage_module, risk_limits as risk_limits_module, lifecycle, multi_trade, pair_catalog, rsi_mr, pnl_labels, protection_guard, strategy_guard_rules, strategy_guards, telemetry
+from . import exchange_target, take_profit_run, fee_tier, profit_lock, profit_protect, profit_trough, opportunity, account_loss, daily_limit as daily_limit_module, demo as demo_module, donchian_trail, live_multi, reporting, small_capital, donchian, exchange, foreign_orders, kill_switch, leverage as leverage_module, risk_limits as risk_limits_module, lifecycle, multi_trade, pair_catalog, rsi_mr, pnl_labels, protection_guard, strategy_guard_rules, strategy_guards, telemetry
 from . import risk as risk_module
 from .billing.entitlement import is_entitled
 from .config import Settings, auto_pairs, manual_pairs
 from .crypto_utils import decrypt
 from .db import get_open_trade, get_trades_closed_on, list_open_trades
 from .indicators import atr as atr_series
-from .models import PROTECTION_PROTECTED, TRADE_OPEN, Trade, TradingAccount
+from .models import PROTECTION_PROTECTED, TRADE_CLOSED, TRADE_OPEN, Trade, TradingAccount
 from .notifications import Notifier
 from .onboarding import TradingMode, resolve_trading_mode
 from .pair_selection import PairCandidate, rank_candidates
@@ -2518,6 +2519,53 @@ async def reconcile_account(
             trade, ctx = await _manage_live_trade(session, account, client, trade, settings, notifier, now=now)
             if current_price is not None:
                 await lifecycle.monitor_trade(ctx, trade, crossover_exit=False, current_price=current_price)
+    finally:
+        await client.close()
+
+
+async def check_targets_account(session: Session, account: TradingAccount, settings: Settings, notifier: Notifier) -> None:
+    """The recovery loop's pass for an account whose healthy open trade owns an exchange-held target, or whose target trade closed in the last few minutes (exchange_target.py). A healthy trade costs ONE open-orders call and
+    ONE position read; a closed one costs ONE open-orders call; anything off goes to the full reconcile. Never places an entry; takes no trade the account does not already have."""
+    from datetime import timedelta
+
+    now = datetime.now(timezone.utc)
+    open_trades = [t for t in list_open_trades(session, account.id) if not t.is_paper and t.target_price is not None]
+    since = now - timedelta(minutes=exchange_target.LEFTOVER_SWEEP_MINUTES)
+    closed = list(
+        session.scalars(
+            select(Trade).where(Trade.account_id == account.id, Trade.status == TRADE_CLOSED, Trade.is_paper.is_(False), Trade.target_price.is_not(None), Trade.closed_at >= since)
+        ).all()
+    )
+    # A pair is swept only when NO open live trade of the account is on it, whether that trade owns a target or not: a new trade on the same pair (no plan, setting off) must never meet the sweep.
+    open_pairs = {(t.pair or account.pair) for t in list_open_trades(session, account.id) if not t.is_paper}
+    closed = [t for t in closed if (t.pair or account.pair) not in open_pairs]
+    if not open_trades and not closed:
+        return
+    api_key, api_secret = _resolve_credentials(account, settings, is_paper=False)
+    if api_key is None:
+        return
+    client = exchange.build_exchange_client(exchange="binance", market_type=account.market_type, api_key=api_key, api_secret=api_secret, sandbox=False)
+    try:
+        for trade in open_trades:
+            if trade.status == TRADE_OPEN and trade.protection_status == PROTECTION_PROTECTED:
+                venue = build_venue(client, market_type=account.market_type, pair=trade.pair or account.pair, spot_stop_limit_buffer_pct=settings.spot_stop_limit_buffer_pct)
+                ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=bool(trade.is_demo))
+                try:
+                    await venue.prepare(managing=True)
+                except (exchange.UnsupportedAccountMode, exchange.UnsupportedSymbol, ProtectionUnavailable):
+                    await lifecycle.mark_attention(ctx, trade, lifecycle.ATTN_CANNOT_VERIFY)
+                    continue
+                await exchange_target.light_check(ctx, trade)
+            else:
+                await _manage_live_trade(session, account, client, trade, settings, notifier, now=now)
+        for trade in closed:
+            venue = build_venue(client, market_type=account.market_type, pair=trade.pair or account.pair, spot_stop_limit_buffer_pct=settings.spot_stop_limit_buffer_pct)
+            ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=bool(trade.is_demo))
+            try:
+                await venue.prepare(managing=True)
+            except (exchange.UnsupportedAccountMode, exchange.UnsupportedSymbol, ProtectionUnavailable):
+                continue
+            await exchange_target.sweep_leftovers(ctx, trade)
     finally:
         await client.close()
 

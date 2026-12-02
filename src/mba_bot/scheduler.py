@@ -29,13 +29,13 @@ import logging
 import time
 from datetime import datetime, timezone
 
-from . import exchange, lock_watch, opportunity
+from . import exchange, exchange_target, lock_watch, opportunity
 from .config import Settings
 from .db import list_active_accounts, list_live_unsettled_trades, list_open_stop_limit_trades, session_scope
 from .models import PROTECTION_PROTECTED, TRADE_OPEN, TradingAccount
 from .notifications import build_notifier
 from .operator_settings import effective_settings
-from .trader import process_account, reconcile_account
+from .trader import check_targets_account, process_account, reconcile_account
 
 logger = logging.getLogger(__name__)
 
@@ -219,9 +219,12 @@ async def run_once(settings: Settings) -> None:
 
 async def _recover_one(
     account_id: str, settings: Settings, *, current_price: float | None = None, pair: str | None = None,
-    slots: asyncio.Semaphore | None = None,
+    slots: asyncio.Semaphore | None = None, targets_only: bool = False,
 ) -> str:
     async def work(session, account, notifier):
+        if targets_only:
+            await check_targets_account(session, account, settings, notifier)
+            return
         await reconcile_account(session, account, settings, notifier, current_price=current_price, pair=pair)
 
     async with _lock_for(account_id):
@@ -245,11 +248,18 @@ async def recover_once(settings: Settings, *, include_healthy: bool = False) -> 
                 if include_healthy or t.status != TRADE_OPEN or t.protection_status != PROTECTION_PROTECTED
             }
         )
+    with session_scope() as session:  # the exchange-held target (exchange_target.py): healthy open trades that OWN a target, and targets that closed a moment ago, are checked every round, whatever the setting says now
+        target_live, target_recent = exchange_target.accounts_to_check(session, datetime.now(timezone.utc))
+    target_accounts = sorted((target_live | target_recent) - set(account_ids))
     if account_ids:
         logger.info("reconciling %d account(s) with live trades needing attention", len(account_ids))
         slots = asyncio.Semaphore(max(1, settings.max_concurrent_cycles))
         tasks = {asyncio.ensure_future(_recover_one(a, settings, slots=slots)): a for a in account_ids}
         await _wait_round(tasks, timeout=settings.cycle_watchdog_seconds, label="reconciliation")
+    if target_accounts:
+        slots = asyncio.Semaphore(max(1, settings.max_concurrent_cycles))
+        tasks = {asyncio.ensure_future(_recover_one(a, settings, slots=slots, targets_only=True)): a for a in target_accounts}
+        await _wait_round(tasks, timeout=settings.cycle_watchdog_seconds, label="exchange take-profit check")
 
 
 async def monitor_stop_limits_once(settings: Settings) -> None:
@@ -390,6 +400,7 @@ async def _supervised(name: str, make_loop) -> None:
 
 
 async def run_forever(settings: Settings) -> None:
+    exchange_target.active(settings)  # start-up check of the EXCHANGE_TAKE_PROFIT refusal table: logs a refusal, never changes a setting
     # Startup reconciliation: before the first poll, bring every live trade
     # in line with Binance. SQLite alone is never trusted after a restart.
     try:

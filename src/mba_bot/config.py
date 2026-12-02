@@ -481,6 +481,9 @@ class Settings:
     # best price, which was NOT simulated, with a minimum improvement and a minimum interval per stop move to bound the exchange calls.
     profit_lock_r: float = 0.0
     profit_lock_every_round: bool = False
+    # The exchange-held 1R take-profit (docs/safety/exchange_take_profit.md): a conditional TAKE_PROFIT_MARKET with closePosition, placed after the protective stop is confirmed. OFF by default. It needs the polled take-profit
+    # layer to be OFF (TAKE_PROFIT_MODE=off); with the layer on the target is refused and logged (exchange_target.conflict).
+    exchange_take_profit: bool = False
     profit_move_min_interval_seconds: int = 900
     profit_move_min_improve_atr: float = 0.25
     # The take-profit layer (docs/safety/take_profit_management.md). off (the default) | observe | paper | live. Anything else is off. take_profit_live_enabled is the separate owner switch for LIVE accounts and is false by default.
@@ -757,6 +760,7 @@ def load_settings() -> Settings:
         fee_guard_expected_move_atr=min(20.0, max(0.0, _env_float("FEE_GUARD_EXPECTED_MOVE_ATR", 1.0))),
         profit_lock_r=_lock_r_from_env("PROFIT_LOCK_R"),
         profit_lock_every_round=_env_bool("PROFIT_LOCK_EVERY_ROUND", False),
+        exchange_take_profit=_env_bool("EXCHANGE_TAKE_PROFIT", False),
         profit_move_min_interval_seconds=min(86_400, max(60, _env_int("PROFIT_MOVE_MIN_INTERVAL_SECONDS", 900))),
         profit_move_min_improve_atr=min(5.0, max(0.01, _env_float("PROFIT_MOVE_MIN_IMPROVE_ATR", 0.25))),
         take_profit_mode=(os.environ.get("TAKE_PROFIT_MODE") or "off").strip().lower() if (os.environ.get("TAKE_PROFIT_MODE") or "off").strip().lower() in ("off", "observe", "paper", "live") else "off",

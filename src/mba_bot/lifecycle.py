@@ -131,6 +131,8 @@ def client_id(trade: Trade, role: str, attempt: int = 0) -> str:
         return f"{base}s{attempt}"
     if role == "exit":
         return f"{base}x{attempt}"
+    if role == "target":  # the exchange-held take-profit (exchange_target.py): `...g<seq>`, a cancelled id is never reused
+        return f"{base}g{attempt}"
     raise ValueError(role)
 
 
@@ -271,6 +273,11 @@ async def open_live_trade(
     paused = await kill_switch.acheck(session, ctx.settings)
     if paused.engaged:
         raise kill_switch.EntryPaused(paused)
+    from . import exchange_target
+
+    if exchange_target.signal_already_used(session, ctx.settings, account_id=account.id, pair=pair or account.pair, strategy_id=strategy_id, now=ctx.now):
+        logger.info("account %s: not entering %s: the last trade on this pair and strategy was closed by its take-profit and no new candle has opened (a fresh signal is required)", account.id, pair or account.pair)
+        return None
     stop = venue.round_stop(stop_price, side=side)
     # A LIVE account holds at most ONE non-terminal trade unless LIVE_MULTI_POSITION is on and the account has more slots (live_multi.slot_cap, never above 3). The database allows one per account AND
     # pair, so this is the check that keeps the slot rule: before any write and before any order.
@@ -449,6 +456,12 @@ async def _after_entry(ctx: LiveContext, trade: Trade, order: venue_mod.OrderInf
     if trade.status == TRADE_OPEN and trade.protection_status == PROTECTION_PROTECTED:
         await _record_entry_fill(ctx, trade, order, signal_price=signal_price)  # after the stop rests, before the customer is told the entry price
         await _announce_entry(ctx, trade, risk_text)
+        try:  # the exchange-held target (OFF by default): planned and placed only now that the stop is confirmed; a failure here never touches the trade
+            from . import exchange_target
+
+            await exchange_target.on_protected(ctx, trade)
+        except Exception as exc:  # noqa: BLE001
+            _safe_log("warning", "account %s: the exchange take-profit step failed (%s); the stop is unchanged", _safe_account_id(ctx), type(exc).__name__)
     return trade
 
 
@@ -991,10 +1004,11 @@ async def finalize_exchange_close(ctx: LiveContext, trade: Trade, *, reason: str
     was_attention = trade.status == TRADE_ATTENTION or trade.attention_reason is not None
     account_id = _safe_account_id(ctx)
     # Make sure no resting bot order survives to affect a future position.
-    await _clear_leftover_orders(ctx, account_id)
+    await _clear_leftover_orders(ctx, account_id, owns_target=trade.target_price is not None, closing_trade_id=str(trade.id))
     protection = PROTECTION_TRIGGERED if reason == "exchange_stop_triggered" else PROTECTION_CANCELLED
-    if await _finalize(ctx, trade, reason=reason, fallback_price=trade.stop_loss_price, protection=protection):
-        label = "stop-loss triggered at Binance" if reason == "exchange_stop_triggered" else "closed on Binance"
+    fallback = trade.target_price if (reason == "take_profit_market" and trade.target_price is not None) else trade.stop_loss_price
+    if await _finalize(ctx, trade, reason=reason, fallback_price=fallback, protection=protection):
+        label = {"exchange_stop_triggered": "stop-loss triggered at Binance", "take_profit_market": "take profit triggered at Binance"}.get(reason, "closed on Binance")
         await _notify(
             ctx,
             f"[{_mode_tag(ctx)}] Exited {trade.side.upper()} {_pair(ctx, trade)} ({label})\n"
@@ -1004,13 +1018,43 @@ async def finalize_exchange_close(ctx: LiveContext, trade: Trade, *, reason: str
             await _clear_attention(ctx, trade)
 
 
-async def _clear_leftover_orders(ctx: LiveContext, account_id: str) -> None:
-    """Cancel every bot-prefixed order still resting on the trade's symbol (the customer's own orders are never touched). Best effort: a failure is logged and never stops the close."""
+async def _clear_leftover_orders(ctx: LiveContext, account_id: str, *, owns_target: bool = False, closing_trade_id: str | None = None) -> None:
+    """Cancel every bot-prefixed order still resting on the trade's symbol (the customer's own orders are never touched). Best effort: a failure is logged and never stops the close.
+    A trade that owned an exchange-held target (a closePosition order that could close a LATER position) is also READ BACK: an order still listed is cancelled once more and, if it is still there, the owner is alerted; the
+    recovery loop keeps sweeping that symbol for a few minutes (exchange_target.sweep_leftovers)."""
+    from . import exchange_target
+
+    try:
+        spare = exchange_target.spared_client_ids(ctx, except_trade_id=closing_trade_id)  # another trade open on this symbol keeps its stop and target
+    except Exception:  # noqa: BLE001 - the cleanup of a closed trade's orders is the first duty; an unreadable row must not stop it
+        spare = set()
     try:
         for cid, cond in await ctx.venue.list_open_bot_orders():
-            await ctx.venue.cancel_by_client_id(cid, conditional=cond)
+            if cid not in spare:
+                await ctx.venue.cancel_by_client_id(cid, conditional=cond)
     except Exception:  # noqa: BLE001
         _safe_log("warning", "account %s: could not clear leftover orders after close", account_id)
+    if not owns_target:
+        return
+    left = None
+    try:
+        left = [x for x in await ctx.venue.list_open_bot_orders() if x[0] not in spare]
+        for cid, cond in list(left or []):
+            try:
+                await ctx.venue.cancel_by_client_id(cid, conditional=cond)
+            except Exception:  # noqa: BLE001
+                _safe_log("warning", "account %s: a leftover order would not cancel", account_id)
+        if left:
+            left = [x for x in await ctx.venue.list_open_bot_orders() if x[0] not in spare]
+    except Exception:  # noqa: BLE001
+        _safe_log("warning", "account %s: could not read back the leftover orders after close", account_id)
+        left = left or ["unreadable"]
+    if left:
+        _safe_log("warning", "account %s: bot order(s) possibly still on the book after the close (leftover_not_cancelled)", account_id)
+        try:
+            await exchange_target._alert_owner(ctx, "A bot conditional order may still be on the book after a trade closed and could not be cancelled or read back (leftover_not_cancelled). It could close a position opened by hand. Check open orders on Binance and cancel it.")
+        except Exception:  # noqa: BLE001
+            pass
 
 
 async def execute_exit(
@@ -1165,7 +1209,7 @@ async def _record_exit(
     protection = PROTECTION_TRIGGERED if stop_executed else PROTECTION_CANCELLED
     if not await _finalize(ctx, trade, reason=reason, fallback_price=price_hint or trade.stop_loss_price, protection=protection):
         return "busy"
-    await _clear_leftover_orders(ctx, _safe_account_id(ctx))  # a stop whose cancel could not be confirmed must not outlive the trade
+    await _clear_leftover_orders(ctx, _safe_account_id(ctx), owns_target=trade.target_price is not None, closing_trade_id=str(trade.id))  # a stop whose cancel could not be confirmed must not outlive the trade
     if not emergency:
         label = {
             "exchange_stop_triggered": "stop-loss triggered at Binance",
@@ -1179,6 +1223,8 @@ async def _record_exit(
             "time_stop": "time stop",
             "profit_lock": "profit lock",
             "take_profit": "take profit",
+            "take_profit_market": "take profit",
+            "take_profit_immediate": "take profit",
         }.get(reason, "closed")
         await _notify(
             ctx,
@@ -1279,6 +1325,7 @@ async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_
     alert_pair = _safe_get(trade, "pair", None) or _safe_get(ctx.account, "pair", "-")
     alert_trade_id = _safe_get(trade, "id", "?")
     old_stop_value = _safe_get(trade, "stop_loss_price", 0.0)
+    owns_target = _safe_get(trade, "target_price", None) is not None  # read here, before any exchange call: the failure handler below must read nothing from the trade
     if reason == "profit_lock":
         alert_text = (
             f"[{_mode_tag(ctx)}] Could not move the stop on {_pair(ctx, trade)} to the profit-lock level {stop:.4f}. Your existing stop-loss at {trade.stop_loss_price:.4f} is still in place. "
@@ -1296,7 +1343,16 @@ async def move_stop(ctx: LiveContext, trade: Trade, *, new_stop: float, current_
         )
     try:
         await venue.protection_precheck(side=trade.side, stop_price=stop)
-        placed = await venue.place_protection(side=trade.side, quantity=trade.quantity, stop_price=stop, client_id=new_cid, entry_price=trade.entry_price)
+        try:
+            placed = await venue.place_protection(side=trade.side, quantity=trade.quantity, stop_price=stop, client_id=new_cid, entry_price=trade.entry_price)
+        except Exception as first:  # noqa: BLE001
+            # The stop wins: if the exchange refused the new stop for want of a conditional-order slot or because a second closePosition order is resting (-4045, -4130) and the trade owns a target, the target is
+            # cancelled and read back, the stop is tried once more, and the check re-places the target afterwards (or sets take_profit_unavailable). A stop move and the profit lock are never blocked by the target.
+            from . import exchange_target
+
+            if not (owns_target and await exchange_target.make_room_for_stop(ctx, trade, first)):
+                raise
+            placed = await venue.place_protection(side=trade.side, quantity=trade.quantity, stop_price=stop, client_id=new_cid, entry_price=trade.entry_price)
         verified = await venue.get_protection(kind=placed.kind, client_id=new_cid)
         if verified is None or not verified.is_resting:
             raise RuntimeError("the new protective order is not resting")
@@ -1381,7 +1437,12 @@ async def reconcile_trade(ctx: LiveContext, trade: Trade) -> Trade:
         if position == 0:
             prot = await _protection_state(ctx, trade)
             fired = prot is not None and prot.state in ("filled", "triggered")
-            await finalize_exchange_close(ctx, trade, reason="exchange_stop_triggered" if fired else "externally_closed")
+            reason = "exchange_stop_triggered" if fired else "externally_closed"
+            if trade.target_price is not None:  # the exchange-held target may have been what closed it
+                from . import exchange_target
+
+                reason = (await exchange_target.reason_when_flat(ctx, trade, stop_fired=fired)) or reason
+            await finalize_exchange_close(ctx, trade, reason=reason)
             return trade
         want_long = trade.side == "long"
         if (position > 0) != want_long:
@@ -1397,6 +1458,13 @@ async def reconcile_trade(ctx: LiveContext, trade: Trade) -> Trade:
             _cas(ctx.session, trade, (TRADE_ATTENTION,), TRADE_OPEN, attention_reason=None)
             await _clear_attention(ctx, trade)
         await _cleanup_stale(ctx, trade)
+        if trade.target_price is not None:  # every round: the target exists and matches, or it is repaired by its deterministic id (exchange_target.check)
+            from . import exchange_target
+
+            try:
+                await exchange_target.check(ctx, trade)
+            except Exception as exc:  # noqa: BLE001
+                _safe_log("warning", "account %s: the exchange take-profit check failed (%s); the stop is unchanged", _safe_account_id(ctx), type(exc).__name__)
         return trade
 
     if prot is not None and (prot.state in ("filled", "triggered") or prot.filled > 0):
@@ -1456,6 +1524,8 @@ async def _cleanup_stale(ctx: LiveContext, trade: Trade) -> None:
     current protective stop. Best effort: never fails the cycle."""
     try:
         keep = {client_id(trade, "stop", trade.protection_attempt or 0)}
+        if trade.target_price is not None:  # a trade that owns a target keeps its target id (exchange_target.py)
+            keep.add(client_id(trade, "target", trade.target_seq or 1))
         for cid, cond in await ctx.venue.list_open_bot_orders():
             if cid not in keep:
                 logger.warning("account %s: cancelling stale bot order", ctx.account.id)
