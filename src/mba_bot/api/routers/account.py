@@ -19,6 +19,7 @@ from ...config import Settings, manual_pairs
 from ...crypto_utils import decrypt, encrypt
 from ...db import get_open_trade, list_open_trades
 from ...multi_trade import bot_strategies, strategy_of
+from ...partial_close import figures_for_trades
 from ...models import PROTECTION_PROTECTED, TRADE_ATTENTION
 from ...legal import RISK_DISCLOSURE_VERSION, has_current_acceptance, record_acceptance
 from ... import setup_advice, account_loss, daily_limit, demo as demo_module, live_multi, risk_limits, small_capital
@@ -962,6 +963,16 @@ async def get_position(
         else:
             unrealized_pnl = (open_trade.entry_price - current_price) * open_trade.quantity
 
+    # Part of the trade may already be closed at a take-profit level: then only the rest is open and valued, and the banked part is shown on its own (partial_close.py). No filled level: nothing changes.
+    partial = figures_for_trades(db, [open_trade], {str(open_trade.id): current_price}).get(str(open_trade.id))
+    extra: dict = {}
+    if partial is not None:
+        unrealized_pnl = partial.unrealized_pnl
+        extra = dict(
+            original_quantity=partial.original_quantity, remaining_quantity=partial.remaining_quantity, closed_quantity=partial.closed_quantity, banked_pnl=partial.banked_pnl,
+            total_pnl=partial.total_pnl, pnl_if_stopped=partial.pnl_if_stopped,
+        )
+
     return PositionOut(
         has_position=True,
         pair=open_trade.pair or account.pair,
@@ -974,6 +985,7 @@ async def get_position(
         unrealized_pnl=unrealized_pnl,
         opened_at=open_trade.opened_at,
         protected=None if open_trade.is_paper else open_trade.protection_status == PROTECTION_PROTECTED,
+        **extra,
     )
 
 
@@ -983,6 +995,7 @@ def get_positions(customer: Customer = Depends(require_legal_acceptance), db: Se
     before. A normal account has zero or one; a paper multi-trade test account up to three."""
     account = _require_account(customer)
     rows = list_open_trades(db, account.id)
+    partial = figures_for_trades(db, rows)  # only trades with a filled take-profit level; no price needed: the page adds its own price
     return OpenTradesOut(
         open_count=len(rows),
         trades=[
@@ -990,6 +1003,11 @@ def get_positions(customer: Customer = Depends(require_legal_acceptance), db: Se
                 id=t.id, pair=t.pair or account.pair, side=t.side, status=t.status, is_paper=t.is_paper, is_demo=bool(t.is_demo), strategy_id=strategy_of(t),
                 entry_price=t.entry_price, quantity=t.quantity, stop_loss_price=t.stop_loss_price, initial_stop_price=t.initial_stop_price, opened_at=t.opened_at,
                 protected=None if t.is_paper else t.protection_status == PROTECTION_PROTECTED,
+                original_quantity=p.original_quantity if (p := partial.get(str(t.id))) else None,
+                remaining_quantity=p.remaining_quantity if p else None,
+                closed_quantity=p.closed_quantity if p else None,
+                banked_pnl=p.banked_pnl if p else None,
+                pnl_if_stopped=p.pnl_if_stopped if p else None,
             )
             for t in rows
         ],

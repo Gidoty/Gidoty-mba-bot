@@ -1,6 +1,7 @@
 // What the Positions page shows for every open trade, from GET /api/account/positions (the trades) and GET /api/account/positions/prices (the latest public price of each pair). Pure, so it can be tested.
 // Nothing about the account itself appears here: only the trade's own price move, its result in the quote currency and its result in R.
 import { fmt, signed } from "./format.js";
+import { partialView } from "./partialClose.js";
 
 export const LABELS = {
   pair: "Pair",
@@ -36,7 +37,7 @@ export function openPositionView(trade, price) {
     current: now,
     stop: num(trade.stop_loss_price),
     quantity: qty,
-    unrealised: move !== null && qty !== null ? move * qty : null,
+    unrealised: move !== null && qty !== null ? move * (partialView(trade, now).openQty ?? qty) : null, // the open part only when some of the trade has closed
     priceMovePct: move !== null && entry ? (move / entry) * 100 : null,
     r: move !== null && risk ? move / risk : null,
   };
@@ -66,6 +67,10 @@ export function toCardPosition(trade, price) {
     current_price: v.current,
     stop_loss_price: v.stop,
     quantity: v.quantity,
+    original_quantity: trade.original_quantity ?? null,
+    remaining_quantity: trade.remaining_quantity ?? null,
+    closed_quantity: trade.closed_quantity ?? null,
+    banked_pnl: trade.banked_pnl ?? null,
     unrealized_pnl: v.unrealised,
     opened_at: trade.opened_at,
     protected: trade.protected ?? null,

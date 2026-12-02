@@ -1,5 +1,6 @@
 // Pure numbers for the open-position card, kept out of the component so they can be tested.
 import { fmt } from "./format.js";
+import { partialView } from "./partialClose.js";
 
 // Decimals that keep a price readable at its own scale: 104,250 -> 0, 620.4 -> 2, 0.45 -> 4, 0.0009 -> 6.
 export function priceDecimals(price) {
@@ -32,7 +33,8 @@ export function positionView(position) {
   const distance = has(stop) && has(now) ? Math.abs(now - stop) : null;
   const distancePct = distance !== null && now ? (distance / Math.abs(now)) * 100 : null;
   // Result if the stop fills at its price: negative is a loss. A long loses when the stop is below entry, a short when it is above.
-  const pnlIfStopped = has(stop) && has(entry) && has(qty) ? (long ? stop - entry : entry - stop) * qty : null;
+  // With a part already closed at a take-profit level it is the banked result plus the result of the open rest (partialClose.js); otherwise exactly the old number.
+  const pnlIfStopped = has(stop) && has(entry) && has(qty) ? partialView(position, now).ifStopped : null;
   // Price on the wrong side of the stop: the stop should already have triggered.
   const beyondStop = has(stop) && has(now) ? (long ? now <= stop : now >= stop) : false;
   // Where the stop sits relative to the current price (a stop the price has crossed is on the other side of where it should be).
