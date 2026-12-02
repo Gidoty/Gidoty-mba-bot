@@ -453,3 +453,18 @@ def test_the_same_rule_holds_on_paper(db):
         assert t.status == "closed" and t.close_reason == "take_profit"
         assert [r.state for r in take_profit_run.rows_of(s, tid)] == [TP_FILLED] * 5
         assert t.pnl == pytest.approx(0.3 * 10.5 + 0.25 * 20.5 + 0.2 * 30.5 + 0.15 * 40.5 + 0.1 * 55.0)
+
+
+# ------------------------------------------------------------------------------------------------ the polling limit (known limitation, not changed)
+def test_LIMIT_a_touch_of_1r_between_two_rounds_is_not_closed_when_the_price_is_back_under_the_entry_plus_the_cost_buffer(monkeypatch, db):
+    client, settings, aid, t = open_trade(monkeypatch, config=FULL)
+    run_round(aid, client, settings, price=85.0, peak=L1 + 5)  # the best price touched 1 R (137) between two rounds; now it is under the entry (90)
+    assert the_trade(aid).status == "open" and client.position == pytest.approx(0.212)
+    assert not [o for o in client.orders.values() if not o["conditional"] and o["client_id"][27:28] in ("t", "x")]  # nothing was sent: no close happens
+
+
+def test_LIMIT_a_touch_between_two_rounds_is_closed_late_at_the_market_only_while_the_price_is_still_above_the_entry_plus_the_cost_buffer(monkeypatch, db):
+    client, settings, aid, t = open_trade(monkeypatch, config=FULL)
+    run_round(aid, client, settings, price=100.0, peak=L1 + 5)  # back to 100: still above 90 plus the 0.3 buffer
+    a = the_trade(aid)
+    assert a.status == "closed" and a.exit_price == pytest.approx(100.0) and rows(aid)[0][11] is True  # closed at the market of that moment (not at 137), marked late
