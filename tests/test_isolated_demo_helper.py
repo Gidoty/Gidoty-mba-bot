@@ -95,17 +95,20 @@ def test_a_database_without_the_scripts_version_number_is_refused(tmp_path):
     assert any("not this script's own" in p for p in problems(folder, tmp_path))
 
 
-def _own_db(folder, *, customers=(iso.DEMO_EMAIL,), credentials=0, live_flag=False, accounts=1):
+def _own_db(folder, *, customers=(iso.DEMO_EMAIL,), credentials=0, live_flag=False, accounts=1, target=iso.PLACEHOLDER_TARGET, with_target_column=True):
     con = sqlite3.connect(folder / iso.DB_FILE)
     con.execute("create table customers (email text)")
     con.execute("create table api_credentials (id integer)")
-    con.execute("create table trading_accounts (live_trading_enabled_at text, bot_started_at text)")
+    con.execute("create table trading_accounts (live_trading_enabled_at text, bot_started_at text" + (", notification_target text)" if with_target_column else ")"))
     for c in customers:
         con.execute("insert into customers values (?)", (c,))
     for _ in range(credentials):
         con.execute("insert into api_credentials values (1)")
     for _ in range(accounts):
-        con.execute("insert into trading_accounts values (?, NULL)", ("2026-01-01" if live_flag else None,))
+        if with_target_column:
+            con.execute("insert into trading_accounts values (?, NULL, ?)", ("2026-01-01" if live_flag else None, target))
+        else:
+            con.execute("insert into trading_accounts values (?, NULL)", ("2026-01-01" if live_flag else None,))
     con.execute(f"PRAGMA user_version = {iso.USER_VERSION}")
     con.commit()
     con.close()
@@ -187,8 +190,8 @@ def demo_settings(**kw):
     return make_settings(max_notional_multiplier=100.0, demo_runner=True, exchange_take_profit=True, take_profit_mode="off", **kw)
 
 
-def demo_account(settings, *, live_credential=False, live_flag=False):
-    account_id = new_account(settings, market_type="futures")
+def demo_account(settings, *, live_credential=False, live_flag=False, target=iso.PLACEHOLDER_TARGET):
+    account_id = new_account(settings, market_type="futures", notification_target=target)
     with session_scope() as s:
         a = s.get(TradingAccount, account_id)
         if not live_credential:
@@ -419,3 +422,290 @@ def test_meter_summary_adds_up_the_minutes(tmp_path):
     s = iso.summarize_meter(tmp_path / iso.METER_FILE)
     assert s["minutes"] == 2 and s["requests"] == 8 and s["by_path"]["/fapi/v1/openAlgoOrders"]["per_minute"] == 4.0 and s["max_used_weight_1m"] == 8
     assert iso.summarize_meter(tmp_path / "none.jsonl") == {"minutes": 0}
+
+
+# --- Card V part A: the account the main loop processes, and nothing that can send ----------------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("target, text", [(None, "Delete the folder and run `setup` again"), ("123456789", "not the placeholder")])
+def test_an_account_without_the_placeholder_target_is_refused(tmp_path, target, text):
+    folder = make_folder(tmp_path)
+    _own_db(folder, target=target)
+    found = problems(folder, tmp_path)
+    assert any(text in p for p in found)
+    if target is None:
+        assert any("older `setup`" in p and "main loop would skip it" in p for p in found)
+
+
+def test_a_database_made_by_the_old_setup_without_the_column_is_refused_the_same_way(tmp_path):
+    folder = make_folder(tmp_path)
+    _own_db(folder, with_target_column=False)
+    assert any("older `setup`" in p for p in problems(folder, tmp_path))
+
+
+def test_an_account_with_the_placeholder_target_passes(tmp_path):
+    folder = make_folder(tmp_path)
+    _own_db(folder)
+    assert problems(folder, tmp_path) == []
+
+
+@pytest.mark.parametrize("token", ["123456:real-looking-token", None, ""])
+def test_the_placeholder_telegram_token_is_required(tmp_path, token):
+    folder = make_folder(tmp_path, TELEGRAM_BOT_TOKEN=token)
+    assert any("TELEGRAM_BOT_TOKEN" in p for p in problems(folder, tmp_path))
+
+
+def test_guard_prints_the_reason_for_an_old_folder(tmp_path, capsys):
+    folder = make_folder(tmp_path)
+    _own_db(folder, target=None)
+    assert iso.cmd_guard(type("A", (), {"dir": str(folder)})()) == 1
+    assert "NOT SAFE TO RUN" in capsys.readouterr().out
+
+
+def test_setup_creates_the_account_with_the_placeholder_target_and_guard_then_passes(db, tmp_path, monkeypatch, capsys):
+    """Drives cmd_setup itself with a fake keyboard and the fake exchange (the interactive prompt is the only part this cannot test)."""
+    import getpass
+
+    from mba_bot import exchange
+
+    folder = tmp_path / "state"
+    monkeypatch.setattr(os, "environ", {"PATH": os.environ.get("PATH", "/usr/bin"), "HOME": str(tmp_path)})
+    monkeypatch.setattr(iso, "dotenv_files_above", lambda code_root: [])
+    answers = iter(["key-for-test", "secret-for-test"])
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": next(answers))
+    monkeypatch.setattr(exchange, "build_exchange_client", lambda **kw: futures_client(price=100.0))
+    assert iso.cmd_setup(type("A", (), {"dir": str(folder), "pair": "BNB/USDT", "capital": 100.0, "poll_seconds": 30})()) == 0
+    con = sqlite3.connect(folder / iso.DB_FILE)
+    assert [r[0] for r in con.execute("select notification_target from trading_accounts")] == [iso.PLACEHOLDER_TARGET]
+    con.close()
+    assert iso.cmd_guard(type("A", (), {"dir": str(folder)})()) == 0
+    out = capsys.readouterr().out
+    assert "key-for-test" not in out and "secret-for-test" not in out
+
+
+def block_network(monkeypatch):
+    """Every way the process could reach a network (httpx, urllib, a raw socket) records the attempt, by host only, and fails."""
+    import socket
+    import urllib.request
+
+    import httpx
+
+    attempts: list[str] = []
+
+    def refuse(kind, where):
+        attempts.append(f"{kind} {where}")
+        raise AssertionError(f"network attempt: {kind}")
+
+    async def a_send(self, request, **kw):
+        refuse("httpx", request.url.host)
+
+    def s_send(self, request, **kw):
+        refuse("httpx", request.url.host)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", a_send)
+    monkeypatch.setattr(httpx.Client, "send", s_send)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: refuse("urllib", "?"))
+    monkeypatch.setattr(socket.socket, "connect", lambda self, addr: refuse("socket", str(addr[0]) if isinstance(addr, tuple) else "unix"))
+    return attempts
+
+
+def test_install_no_send_makes_every_notifier_a_log_line(monkeypatch, caplog):
+    from mba_bot import scheduler
+    from mba_bot.notifications import telegram, whatsapp
+
+    attempts = block_network(monkeypatch)
+    iso.install_no_send(monkeypatch.setattr)
+    caplog.set_level("INFO", logger="isolated_demo")
+    built = scheduler.build_notifier("telegram", telegram_bot_token=iso.FAKE_TELEGRAM_TOKEN, whatsapp_provider_token=None)
+    asyncio.run(built.send(iso.PLACEHOLDER_TARGET, "hello"))
+    asyncio.run(telegram.TelegramNotifier(iso.FAKE_TELEGRAM_TOKEN).send("1", "twelve chars"))  # a notifier built anywhere else
+    asyncio.run(whatsapp.WhatsAppNotifier("tok").send("+100", "x"))
+    assert attempts == []
+    assert [r.getMessage() for r in caplog.records if r.name == "isolated_demo"] == ["demo notifier: would send 5 characters", "demo notifier: would send 12 characters", "demo notifier: would send 1 characters"]
+
+
+def hand_closed_demo_trade(monkeypatch, *, install_guard: bool):
+    """The demo account, one forced entry, then the position is closed by hand on the exchange. The next scheduler cycle books the close and notifies the account."""
+    from helpers_live import install
+    from mba_bot import scheduler
+    from mba_bot.models import Trade
+
+    settings = demo_settings(telegram_bot_token=iso.FAKE_TELEGRAM_TOKEN)
+    client = futures_client(price=100.0)
+    install(monkeypatch, client)
+    account_id = demo_account(settings)
+    trade = run_force(client, settings, account_id, side="long", r_pct=0.5)
+    assert trade is not None
+    asyncio.run(client.create_order("BTC/USDT:USDT", "market", "sell", abs(client.position), None, {"reduceOnly": True, "clientOrderId": "hand-close"}))
+    assert client.position == 0
+    if install_guard:
+        iso.install_no_send(monkeypatch.setattr)
+    outcome = asyncio.run(scheduler._run_one_locked(account_id, settings))
+    with session_scope() as s:
+        status = s.query(Trade).one().status
+    return outcome, status
+
+
+def test_a_demo_cycle_makes_no_http_request_and_no_telegram_send(db, monkeypatch, caplog):
+    attempts = block_network(monkeypatch)
+    caplog.set_level("INFO", logger="isolated_demo")
+    outcome, status = hand_closed_demo_trade(monkeypatch, install_guard=True)
+    assert outcome == "ok" and status == "closed"  # the cycle ran to the end and booked the close, which notifies the account
+    assert attempts == []
+    assert [r.getMessage() for r in caplog.records if r.name == "isolated_demo" and "would send" in r.getMessage()]  # the notification WAS attempted, and only logged
+
+
+def test_the_same_cycle_without_the_guard_does_reach_the_network_so_the_test_above_means_something(db, monkeypatch):
+    attempts = block_network(monkeypatch)
+    outcome, status = hand_closed_demo_trade(monkeypatch, install_guard=False)
+    assert status == "closed"
+    assert attempts and all(a.startswith("httpx api.telegram.org") for a in attempts)  # the real notifier tried to post to Telegram
+
+
+def test_the_main_loop_processes_the_isolated_account_and_reaches_trade_management(db, monkeypatch):
+    from helpers_live import FakeNotifier, install, run_cycle
+    from mba_bot import trader
+
+    settings = demo_settings()
+    client = futures_client(price=100.0)
+    install(monkeypatch, client)
+    account_id = demo_account(settings)
+    run_force(client, settings, account_id, side="long", r_pct=0.5)
+    managed = []
+    real = trader._manage_live_trade
+
+    async def spy(session, account, c, trade, settings, notifier, **kw):
+        managed.append(str(trade.id)[:8])
+        return await real(session, account, c, trade, settings, notifier, **kw)
+
+    monkeypatch.setattr(trader, "_manage_live_trade", spy)
+    run_cycle(account_id, settings, FakeNotifier())
+    assert len(managed) == 1
+    with session_scope() as s:
+        a = s.get(TradingAccount, account_id)
+        assert a.last_scanned_at is not None and iso.scan_age_seconds(a) < 60
+        assert iso.resolved_mode(a, settings) == "demo"
+
+
+def test_an_account_with_no_target_is_skipped_by_the_main_loop_which_is_what_the_old_setup_did(db, monkeypatch, caplog):
+    from helpers_live import FakeNotifier, install, run_cycle
+    from mba_bot import trader
+
+    settings = demo_settings()
+    client = futures_client(price=100.0)
+    install(monkeypatch, client)
+    account_id = demo_account(settings, target=None)
+    run_force(client, settings, account_id, side="long", r_pct=0.5)
+    managed = []
+    real = trader._manage_live_trade
+
+    async def spy(*a, **kw):
+        managed.append(1)
+        return await real(*a, **kw)
+
+    monkeypatch.setattr(trader, "_manage_live_trade", spy)
+    caplog.set_level("INFO")
+    run_cycle(account_id, settings, FakeNotifier())
+    assert managed == [] and "notification channel not linked yet, skipping until it is" in caplog.text
+    with session_scope() as s:
+        a = s.get(TradingAccount, account_id)
+        assert a.last_scanned_at is None and iso.scan_age_seconds(a) is None
+
+
+def test_the_mode_is_demo_for_the_isolated_account_and_paper_or_live_otherwise(db):
+    settings = demo_settings()
+    account_id = demo_account(settings)
+    with session_scope() as s:
+        a = s.get(TradingAccount, account_id)
+        assert iso.resolved_mode(a, settings) == "demo"
+        import dataclasses
+
+        assert iso.resolved_mode(a, dataclasses.replace(settings, demo_runner=False)) == "paper"  # the switch is off in the env file
+        a.live_trading_enabled_at = a.bot_started_at = datetime.now(timezone.utc)
+        a.trial_ends_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        a.has_mainnet_credential  # property, read only
+        assert iso.resolved_mode(a, settings) != "demo"
+
+
+def test_the_status_banner_is_loud_for_paper_and_live_and_reports_the_scan_age():
+    lines, is_demo = iso.status_banner("demo", 12.0, 30.0)
+    assert is_demo and lines[0].startswith("MODE: DEMO") and "last scanned 12 s ago" in lines[1] and "processing this account" in lines[1]
+    for mode in ("paper", "live"):
+        lines, is_demo = iso.status_banner(mode, 5.0, 30.0)
+        assert not is_demo and lines[0].startswith("!!! MODE: " + mode.upper()) and "NOT DEMO" in lines[0] and "DO NOT RUN force-entry" in lines[0]
+    assert "never been processed by the main loop" in iso.status_banner("demo", None, 30.0)[0][1]
+    assert "more than 3 poll intervals" in iso.status_banner("demo", 100.0, 30.0)[0][1]
+
+
+def test_scan_age_treats_a_naive_database_time_as_utc():
+    from types import SimpleNamespace
+
+    now = datetime(2026, 1, 1, 12, 0, 30, tzinfo=timezone.utc)
+    assert iso.scan_age_seconds(SimpleNamespace(last_scanned_at=datetime(2026, 1, 1, 12, 0, 0)), now) == 30.0
+    assert iso.scan_age_seconds(SimpleNamespace(last_scanned_at=None), now) is None
+
+
+def test_run_installs_the_no_send_guard_before_the_bot_starts(tmp_path, monkeypatch):
+    """cmd_run is what the owner starts. When main.main() is reached, no notifier can send."""
+    from mba_bot import exchange, main as bot_main, scheduler
+    from mba_bot.notifications import telegram, whatsapp
+
+    folder = make_folder(tmp_path)
+    _own_db(folder)
+    monkeypatch.setattr(os, "environ", {"PATH": os.environ.get("PATH", "/usr/bin"), "HOME": str(tmp_path)})
+    monkeypatch.setattr(iso, "dotenv_files_above", lambda code_root: [])
+    for obj, name in ((exchange, "build_exchange_client"), (scheduler, "build_notifier"), (telegram.TelegramNotifier, "send"), (whatsapp.WhatsAppNotifier, "send")):
+        monkeypatch.setattr(obj, name, getattr(obj, name))  # so the monkeypatch restores whatever cmd_run replaces
+    seen = {}
+
+    def fake_main():
+        seen["notifier"] = scheduler.build_notifier("telegram", telegram_bot_token="t", whatsapp_provider_token=None)
+        seen["telegram_send"] = telegram.TelegramNotifier.send.__name__
+        seen["whatsapp_send"] = whatsapp.WhatsAppNotifier.send.__name__
+
+    monkeypatch.setattr(bot_main, "main", fake_main)
+    assert iso.cmd_run(type("A", (), {"dir": str(folder)})()) == 0
+    assert type(seen["notifier"]).__name__ == "NoSendNotifier" and seen["telegram_send"] == "would_send" and seen["whatsapp_send"] == "would_send"
+
+
+def test_status_exits_1_and_says_so_when_the_account_is_not_in_demo_mode(db, monkeypatch, capsys):
+    """cmd_status through the real _with_account path, against the fake exchange: a paper-mode account makes it shout and exit 1."""
+    from helpers_live import install
+
+    import dataclasses
+    from types import SimpleNamespace
+
+    on = demo_settings()
+    settings = dataclasses.replace(on, demo_runner=False)  # the switch is off: the account would be paper
+    client = futures_client(price=100.0)
+    install(monkeypatch, client)
+    demo_account(on)
+
+    monkeypatch.setattr(iso, "require_isolation", lambda *a, **k: None)
+    monkeypatch.setattr(iso, "_apply_clean_env", lambda folder: None)
+    monkeypatch.setattr(iso, "_open_db", lambda: settings)
+    monkeypatch.setattr(iso, "_demo_client", lambda account, s: client)
+    rc = iso.cmd_status(SimpleNamespace(dir="/nowhere"))
+    out = capsys.readouterr().out
+    assert rc == 1 and "!!! MODE: PAPER, NOT DEMO" in out and '"mode": "paper"' in out
+    monkeypatch.setattr(iso, "_open_db", lambda: on)
+    assert iso.cmd_status(SimpleNamespace(dir="/nowhere")) == 0
+    out = capsys.readouterr().out
+    assert "MODE: DEMO" in out and '"mode": "demo"' in out and "never been processed" in out
+
+
+def test_guard_prints_where_the_bot_is_imported_from_and_refuses_another_install(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    folder = make_folder(tmp_path)
+    _own_db(folder)
+    monkeypatch.setattr(iso, "dotenv_files_above", lambda code_root: [])
+    origin, own = iso.import_origin()
+    assert own and Path(origin).resolve().is_relative_to((ROOT / "src").resolve())
+    assert iso.cmd_guard(SimpleNamespace(dir=str(folder))) == 0
+    assert f"mba_bot is imported from {origin}" in capsys.readouterr().out
+    import importlib.util
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: SimpleNamespace(origin="/opt/mba-bot/src/mba_bot/__init__.py"))
+    assert iso.cmd_guard(SimpleNamespace(dir=str(folder))) == 1
+    assert "would be imported from /opt/mba-bot/src/mba_bot/__init__.py" in capsys.readouterr().out

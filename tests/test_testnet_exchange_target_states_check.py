@@ -268,7 +268,7 @@ def test_a_price_that_keeps_moving_is_inconclusive_with_three_prices_and_the_run
     t = table(report)
     assert ok is False
     result, detail = t["case 2 (stop fires)"]
-    assert result == "INCONCLUSIVE" and len(re.findall(r"price [\d.]+ code", detail)) == 3 and "refused the stop trigger as already met 3 times" in detail
+    assert result == "INCONCLUSIVE" and len(re.findall(r"try \d: last [\d.]+, mark .*?, code", detail)) == 3 and "refused the stop trigger as already met 3 times" in detail
     assert not any(r == "UNEXPECTED" and s != "start" for s, (r, _) in t.items() if s.startswith("ERROR"))
     assert client.position == 0 and not [o for o in client.orders.values() if o["conditional"] and o["status"] == "open"]
     assert t["final"][1].startswith("position flat")
@@ -333,3 +333,134 @@ def test_a_resting_order_reported_with_reduce_only_is_judged_by_the_bots_own_fun
 class SimpleNamespaceTrade:
     side = "long"
     target_price = 110.0
+
+
+# --- Card V part B: the mark price, the wording, --case -------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+def with_mark(client, mark_of):
+    """Give the fake exchange a mark price reader (ccxt's fetch_mark_price): `mark_of(client)` is read on every call. The fake itself has none, so a test installs one on the instance."""
+    calls = []
+
+    async def fetch_mark_price(symbol, params=None):
+        calls.append(symbol)
+        return {"markPrice": mark_of(client), "info": {}}
+
+    client.fetch_mark_price = fetch_mark_price
+    return calls
+
+
+def spy_triggers(client):
+    placed = []
+    original = client.create_order
+
+    async def spy(symbol, type_, side, amount, price=None, params=None):
+        params = params or {}
+        if params.get("closePosition"):
+            placed.append(("stop" if params.get("stopLossPrice") is not None else "target", params.get("stopLossPrice") or params.get("takeProfitPrice"), client.price))
+        return await original(symbol, type_, side, amount, price, params)
+
+    client.create_order = spy
+    return placed
+
+
+def test_the_mark_price_is_read_on_every_try_and_printed_next_to_the_last_price():
+    client = futures_client(price=100.0)
+    calls = with_mark(client, lambda c: c.price - 0.05)
+    disturb_near_stops(client, 2)  # the first stop try is refused, the second is placed
+    ok, report = run(client)
+    tries = [d for s, r, d in report.rows if " try " in d and d.startswith(("stop try", "target try"))]
+    assert tries and all(re.search(r"last [\d.]+, mark [\d.]+;", d) for d in tries)
+    assert len(calls) == len(tries)  # one mark read per try, no more, no fewer
+    assert any(d.startswith("stop try 2") for d in tries)  # the retry read it again
+
+
+def test_the_stop_is_placed_below_the_lower_of_mark_and_last_and_the_target_keeps_the_last_price():
+    client = futures_client(price=100.0)
+    with_mark(client, lambda c: c.price - 0.05)  # the mark price sits below the last price
+    placed = spy_triggers(client)
+    run(client)
+    stops = [(t, price) for role, t, price in placed if role == "stop"]
+    targets = [(t, price) for role, t, price in placed if role == "target"]
+    near_stop, price_then = stops[-1]  # the case 2 stop is the one that rests near the price; the case 1 stop rests far away
+    assert near_stop < price_then - 0.05  # below the MARK (last minus 0.05), not just below the last price
+    first_target, price_then = targets[0]  # case 1: the target is the firing order, a fraction `near` above the LAST price (not above the lower mark)
+    assert first_target == pytest.approx(price_then * (1 + 0.0004), abs=0.011)
+
+
+def test_with_the_mark_above_the_last_price_the_stop_stays_below_the_last_price():
+    client = futures_client(price=100.0)
+    with_mark(client, lambda c: c.price + 0.05)
+    placed = spy_triggers(client)
+    run(client)
+    assert all(t < price for role, t, price in placed if role == "stop")
+
+
+def test_a_mark_price_that_cannot_be_read_never_stops_the_check_and_the_last_price_is_used():
+    client = futures_client(price=100.0)
+
+    async def broken(symbol, params=None):
+        raise RuntimeError("no such route")
+
+    client.fetch_mark_price = broken
+    ok, report = run(client)
+    tries = [d for s, r, d in report.rows if d.startswith(("stop try", "target try"))]
+    assert ok is True and tries and all("mark unreadable (RuntimeError)" in d and "relative to last (the mark price could not be read)" in d for d in tries if d.startswith("stop try"))
+
+
+def test_the_basis_rule():
+    assert chk.stop_basis(100.0, 99.7, side="long")[0] == 99.7
+    assert chk.stop_basis(100.0, 100.4, side="long")[0] == 100.0
+    assert chk.stop_basis(100.0, 100.4, side="short")[0] == 100.4
+    assert chk.stop_basis(100.0, 99.7, side="short")[0] == 100.0
+    assert chk.stop_basis(100.0, None)[0] == 100.0 and "could not be read" in chk.stop_basis(100.0, None)[1]
+
+
+def test_when_the_last_price_did_not_change_between_tries_the_text_does_not_claim_that_the_market_moved():
+    client = futures_client(price=100.0)
+    with_mark(client, lambda c: c.price - 0.05)
+    disturb_near_stops(client, None)  # every near stop is refused; the last price read is the same every time
+    ok, report = run(client)
+    detail = table(report)["case 2 (stop fires)"][1]
+    assert ok is False and "INCONCLUSIVE" == table(report)["case 2 (stop fires)"][0]
+    assert "the last price did not move between the reads and the orders" in detail
+    assert "moved through the trigger between the price read and the order" not in detail
+    assert "Hypothesis, NOT verified" in detail and len(re.findall(r"mark \d+\.\d+,", detail)) == 3  # the three mark prices are listed
+
+
+def test_when_the_last_price_changed_between_tries_the_text_says_so():
+    text = chk.describe_refusals([(565.9, "565.7", -2021), (565.6, "565.5", -2021), (565.1, "565.0", -2021)])
+    assert "The last price changed between tries (from 565.1 to 565.9)" in text and "did not move" not in text
+    same = chk.describe_refusals([(565.9, "565.7", -2021)] * 3)
+    assert "same on every try (565.9)" in same and "changed between tries" not in same
+
+
+def test_the_near_help_says_that_a_smaller_value_fires_sooner(capsys):
+    with pytest.raises(SystemExit):
+        chk.main(["--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "A SMALLER value fires sooner" in out and "A larger value fires sooner" not in out and "--case" in out
+
+
+def test_case_stop_runs_only_the_stop_case():
+    client = futures_client(price=100.0)
+    ok, report = run(client, opts=chk.Options(near=0.0004, far=0.03, fill_wait=60.0, recenter_every=0.0, settle=0.0, cases=chk.CASES["stop"]))
+    t = table(report)
+    assert ok is True
+    assert any(s.startswith("case 2 (stop fires)") for s in t) and not any(s.startswith("case 1") for s in t)
+    assert "cases: stop" in t["options"][1]
+    assert [side for _, side, _ in client.market_orders] == ["buy"]  # exactly one position was opened; the stop closed it (a conditional order, not a market order)
+
+
+def test_case_target_runs_only_the_target_case_and_both_is_the_default():
+    client = futures_client(price=100.0)
+    ok, report = run(client, opts=chk.Options(near=0.0004, far=0.03, fill_wait=60.0, recenter_every=0.0, settle=0.0, cases=chk.CASES["target"]))
+    t = table(report)
+    assert ok is True and any(s.startswith("case 1") for s in t) and not any(s.startswith("case 2") for s in t)
+    assert chk.CASES["both"] == ("target", "stop") and chk.Options().cases == ("target", "stop")
+
+
+def test_an_unknown_case_is_refused_by_the_parser(capsys):
+    with pytest.raises(SystemExit) as e:
+        chk.main(["--case", "neither"])
+    assert e.value.code == 2

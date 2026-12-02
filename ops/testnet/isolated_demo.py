@@ -21,6 +21,9 @@ What this file guarantees (each point is a check in `isolation_problems`, run be
   * The database must carry this script's version number (PRAGMA user_version), hold exactly one customer (an .invalid address), one account, no live credential, and no live-enabled or bot-started flag.
     A live database has none of that, so pointing the script at it refuses.
   * A `.env` file anywhere above the code (python-dotenv would read it) makes every command refuse; PYTHON_DOTENV_DISABLED is set as a second guard.
+  * The account carries a PLACEHOLDER notification target (not a chat id), so the bot's main loop processes it (trader.process_account returns at once for an account with no target). `run` replaces the bot's notifier with one that
+    only logs "demo notifier: would send <n> characters" and sends nothing, and also turns every Telegram and WhatsApp `send` into the same no-op, so no message can leave the machine. An account made by an older `setup`
+    (no target) makes every command refuse: delete the folder and run `setup` again.
 Keys: typed at a hidden prompt in `setup` only. Never read from arguments, never printed, never logged, never written in clear. They are stored encrypted with a key generated for THIS folder (the live ENCRYPTION_KEY is never read).
 The bot opens no network port. The API server is not started.
 
@@ -61,7 +64,9 @@ ALLOWED_ENV = frozenset(
         "TELEGRAM_BOT_TOKEN",
     }
 )
-FAKE_TELEGRAM_TOKEN = "isolated-demo-no-telegram"  # the scheduler needs a token to build its notifier; the account has no chat target, so nothing is ever sent
+FAKE_TELEGRAM_TOKEN = "isolated-demo-no-telegram"  # the scheduler needs a token to build its notifier; `run` replaces the notifier (install_no_send), so nothing is ever sent
+PLACEHOLDER_TARGET = "isolated-demo-no-chat"  # not a Telegram chat id. The main loop skips an account whose target is None (trader.py:96-98), so the account needs a target; the notifier that would use it sends nothing
+OLD_FOLDER = "the account has no notification target, so the bot's main loop would skip it (this folder was made by an older `setup`). Delete the folder and run `setup` again"
 BOT_PREFIX = "mba"
 
 
@@ -152,6 +157,13 @@ def db_problems(db_path: Path) -> list[str]:
                 problems.append("the database holds more than one account")
             if con.execute("select count(*) from trading_accounts where live_trading_enabled_at is not null or bot_started_at is not null").fetchone()[0]:
                 problems.append("an account in the database is live-enabled or bot-started")
+            columns = {r[1] for r in con.execute("PRAGMA table_info(trading_accounts)")}
+            targets = [r[0] for r in con.execute("select notification_target from trading_accounts")] if "notification_target" in columns else [None] * n
+            for target in targets:
+                if target is None:
+                    problems.append(OLD_FOLDER)
+                elif target != PLACEHOLDER_TARGET:
+                    problems.append("the account's notification target is not the placeholder this script writes (a real chat id could receive messages). Delete the folder and run `setup` again")
     finally:
         con.close()
     return problems
@@ -259,8 +271,74 @@ class Meter:
 
 
 class _NoNotifier:
-    async def send(self, target, message):  # the account has no chat target; nothing is ever sent
+    async def send(self, target, message):  # used by force-entry only; nothing is ever sent
         return None
+
+
+def install_no_send(setter=setattr) -> None:
+    """Make it impossible for the bot process to send a message. Three layers, none of them an edit to a bot module:
+    1. `scheduler.build_notifier` (the one place the scheduler builds a notifier, scheduler.py:107) returns a notifier that logs "demo notifier: would send <n> characters" and sends nothing;
+    2. `TelegramNotifier.send` and `WhatsAppNotifier.send` are replaced by the same no-op, so a notifier built anywhere else (strategy_guards.alert_owner, billing notices) cannot reach the network either;
+    3. the env file allows no owner-alert chat, and the Telegram token must be the placeholder (isolation_problems).
+    `setter` is `setattr` in `run`; a test passes monkeypatch.setattr so everything is undone afterwards."""
+    import logging
+
+    from mba_bot import scheduler
+    from mba_bot.notifications import Notifier, telegram, whatsapp
+
+    log = logging.getLogger("isolated_demo")
+
+    async def would_send(self, target, message):
+        log.info("demo notifier: would send %d characters", len(str(message)))
+        return None
+
+    class NoSendNotifier(Notifier):
+        async def send(self, target, message):
+            return await would_send(self, target, message)
+
+    setter(scheduler, "build_notifier", lambda channel, **kw: NoSendNotifier())
+    setter(telegram.TelegramNotifier, "send", would_send)
+    setter(whatsapp.WhatsAppNotifier, "send", would_send)
+
+
+def resolved_mode(account, settings, now=None) -> str:
+    """The trading mode `trader.process_account` resolves for this account right now ("demo", "paper" or "live"): the same call as trader.py:110-119 (resolve_trading_mode with is_entitled and demo.available)."""
+    from mba_bot import demo as demo_module
+    from mba_bot.billing.entitlement import is_entitled
+    from mba_bot.onboarding import resolve_trading_mode
+
+    now = now or datetime.now(timezone.utc)
+    state = resolve_trading_mode(
+        trial_ends_at=account.trial_ends_at, live_bypass_accepted_at=account.live_bypass_accepted_at, has_paid=is_entitled(account.customer, settings=settings, now=now),
+        live_trading_enabled_at=account.live_trading_enabled_at, has_mainnet_credential=account.has_mainnet_credential, bot_started_at=account.bot_started_at, now=now,
+        demo_enabled=demo_module.available(account, settings),
+    )
+    return state.mode.value
+
+
+def scan_age_seconds(account, now=None) -> float | None:
+    """Seconds since the main loop last started a cycle for this account (trader.py:107 sets last_scanned_at), or None when it never has."""
+    if account.last_scanned_at is None:
+        return None
+    seen = account.last_scanned_at if account.last_scanned_at.tzinfo else account.last_scanned_at.replace(tzinfo=timezone.utc)
+    return round(((now or datetime.now(timezone.utc)) - seen).total_seconds(), 1)
+
+
+def status_banner(mode: str, age: float | None, poll_seconds: float) -> tuple[list[str], bool]:
+    """The lines `status` prints first, and whether the account is in demo mode (False makes `status` exit 1)."""
+    lines = []
+    demo = mode == "demo"
+    if demo:
+        lines.append("MODE: DEMO (the account resolves to demo mode).")
+    else:
+        lines.append(f"!!! MODE: {mode.upper()}, NOT DEMO. THIS ACCOUNT IS NOT IN DEMO MODE. DO NOT RUN force-entry. Stop the bot and run `guard`. !!!")
+    if age is None:
+        lines.append("MAIN LOOP: this account has never been processed by the main loop (last_scanned_at is empty). Is `run` going? An account with no notification target is skipped.")
+    elif age > 3 * poll_seconds:
+        lines.append(f"MAIN LOOP: last scanned {age:.0f} s ago, more than 3 poll intervals ({poll_seconds:.0f} s each). The bot may be stopped (fine for weigh) or the main loop is stuck.")
+    else:
+        lines.append(f"MAIN LOOP: last scanned {age:.0f} s ago (poll interval {poll_seconds:.0f} s): it is processing this account.")
+    return lines, demo
 
 
 def _min_qty(venue, price: float) -> float:
@@ -574,7 +652,7 @@ def cmd_setup(args) -> int:
         session.add(c)
         session.flush()
         a = TradingAccount(
-            customer_id=c.id, bot_code=assign_unique_bot_code(session), pair=args.pair, market_type="futures", notification_channel="telegram", notification_target=None,
+            customer_id=c.id, bot_code=assign_unique_bot_code(session), pair=args.pair, market_type="futures", notification_channel="telegram", notification_target=PLACEHOLDER_TARGET,
             trial_ends_at=start_trial(trial_days=7), allocated_capital=args.capital, demo_enabled_at=datetime.now(timezone.utc),
         )
         session.add(a)
@@ -589,12 +667,25 @@ def cmd_setup(args) -> int:
     return 0
 
 
+def import_origin(code_root: Path = REPO) -> tuple[str | None, bool]:
+    """Where `import mba_bot` would come from (found, not imported) and whether that is this clone's own `src`. The scripts put the clone's `src` first (the sys.path.insert at the top); this proves it on the machine that runs them."""
+    import importlib.util
+
+    spec = importlib.util.find_spec("mba_bot")
+    origin = getattr(spec, "origin", None) if spec else None
+    return origin, bool(origin) and Path(origin).resolve().is_relative_to((code_root / "src").resolve())
+
+
 def cmd_guard(args) -> int:
     problems = isolation_problems(Path(args.dir))
+    origin, own = import_origin()
+    if not own:
+        problems.append(f"the bot would be imported from {origin}, not from this clone's src ({REPO / 'src'}). Run this from the clone with the interpreter described in the plan's run sheet")
     if problems:
         print("NOT SAFE TO RUN:\n  - " + "\n  - ".join(problems))
         return 1
-    print("PASS: marker, env file (0600, allowed names only), own database, no live credential or flag, no .env above the code, not a systemd service.")
+    print("PASS: marker, env file (0600, allowed names only), own database with the placeholder notification target, no live credential or flag, no .env above the code, not a systemd service.")
+    print(f"mba_bot is imported from {origin}")
     return 0
 
 
@@ -604,13 +695,14 @@ def cmd_run(args) -> int:
     _apply_clean_env(folder)
     from mba_bot import exchange, main
 
+    install_no_send()  # the notifier only logs; no Telegram or WhatsApp message can leave this machine
     meter = Meter(folder / METER_FILE)
     real = exchange.build_exchange_client
     exchange.build_exchange_client = lambda **kw: meter.wrap(real(**kw))  # counts requests; changes nothing the bot does
     import atexit
 
     atexit.register(meter.flush)
-    print(f"Running the isolated demo bot. State: {folder}. Stop with Ctrl-C. Meter: {folder / METER_FILE}")
+    print(f"Running the isolated demo bot. State: {folder}. Stop with Ctrl-C. Meter: {folder / METER_FILE}. Messages are replaced by log lines 'demo notifier: would send <n> characters'.")
     main.main()
     return 0
 
@@ -663,10 +755,13 @@ def cmd_status(args) -> int:
         from mba_bot.venue import build_venue
 
         symbol = exchange.exchange_symbol(account.pair, "futures")
+        mode, age = resolved_mode(account, settings), scan_age_seconds(account)
+        banner, is_demo = status_banner(mode, age, float(settings.poll_interval_seconds))
+        print("\n".join(banner))
         venue = build_venue(client, market_type="futures", pair=account.pair)
         await venue.prepare(managing=True)
-        print(json.dumps({"trades": trade_rows(session), "position_size": await venue.signed_position(), "resting": await _resting(client, symbol)}, indent=1, default=str))
-        return 0
+        print(json.dumps({"mode": mode, "last_scanned_at": str(account.last_scanned_at), "last_scanned_age_seconds": age, "trades": trade_rows(session), "position_size": await venue.signed_position(), "resting": await _resting(client, symbol)}, indent=1, default=str))
+        return 0 if is_demo else 1
 
     return _with_account(args, fn)
 
