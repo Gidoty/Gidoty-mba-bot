@@ -70,6 +70,7 @@ class FakeBinance:
         max_conditional_orders: int | None = None,
         allow_immediate_target: bool = False,
         leftover_survives_flat: bool = False,
+        reports_reduce_only_on_close_position: bool = False,
         margin_mode: str | None = "isolated",
         maintenance_tiers=None,
         other_positions=None,
@@ -106,6 +107,9 @@ class FakeBinance:
         self.reject_reduce_only_stop = reject_reduce_only_stop  # a reduceOnly conditional is refused too (the "every placement fails" case)
         self.max_conditional_orders = max_conditional_orders  # a new conditional order beyond this many open ones is refused with code -4045 (None = no limit)
         self.allow_immediate_target = allow_immediate_target  # a take-profit whose trigger is at or beyond the price is ACCEPTED and rests (a model of an exchange that does not refuse it)
+        # Binance's own answers for FINISHED closePosition orders carry reduceOnly=true although the bot sent none (seen on demo, 5b0c011 states check). True: the fake reports it on every closePosition conditional order, resting ones too
+        # (unproven for resting orders; the owner-run states check prints it). False (default): reduceOnly is reported only when the bot sent it, as every older test assumes.
+        self.reports_reduce_only_on_close_position = reports_reduce_only_on_close_position
         self.leftover_survives_flat = leftover_survives_flat  # a closePosition order that rests when the position is flat stays on the book (and then closes WHATEVER position exists when its trigger is crossed) instead of being cancelled
         self._tiers_raise = False
         self.margin_mode = margin_mode  # what symbolConfig reports ("isolated" | "cross"); None = not reported
@@ -350,7 +354,7 @@ class FakeBinance:
                 {
                     "triggerPrice": o.get("trigger"),
                     "type": o.get("order_type", "").lower() or None,
-                    "info": {"orderType": o.get("order_type"), "closePosition": o.get("close_position"), "reduceOnly": o.get("reduce_only"), "workingType": o.get("working_type")},
+                    "info": {"orderType": o.get("order_type"), "closePosition": o.get("close_position"), "reduceOnly": (True if (self.reports_reduce_only_on_close_position and o.get("close_position")) else o.get("reduce_only")), "workingType": o.get("working_type")},
                 }
                 if o["conditional"] and self.market_type == "futures" and o.get("order_type")
                 else {}
