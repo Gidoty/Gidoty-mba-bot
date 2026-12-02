@@ -1,7 +1,7 @@
 # Bot-level demo plan: exchange-held take-profit (PR 147)
 
 Status: plan and owner-run tooling only. Nothing here was run by Claude. No trade was placed, no key was read, no bot logic changed.
-Tooling: `ops/testnet/isolated_demo.py` (owner-run), tests in `tests/test_isolated_demo_helper.py` (fake exchange only).
+Tooling (owner-run, fake-exchange tests only): `ops/testnet/isolated_demo.py` (the isolated bot-level demo, tests in `tests/test_isolated_demo_helper.py`) and `ops/testnet/check_exchange_target_states.py` (the final-state check of section 9, tests in `tests/test_testnet_exchange_target_states_check.py`). Run the state check FIRST: if it fails, the bot-level demo would book the wrong reasons.
 
 ## 0. Owner decision first: the recovery loop skips demo trades
 
@@ -127,6 +127,11 @@ Only the main loop is measured until Card S (section 0). A measurement of the 15
 
 ## 6. Run sheet
 
+Step 0 (before anything else): the final-state check, section 9
+0a. `export DEMO_API_KEY=...` and `export DEMO_API_SECRET=...` typed in your own shell (hidden entry, for example `read -s DEMO_API_KEY; export DEMO_API_KEY`). Never put them in a file or on the command line.
+0b. `python ops/testnet/check_exchange_target_states.py --symbol BNB/USDT --out target_states.txt`. Type yes. It needs the symbol flat with no open orders and refuses otherwise. Stop rule: any UNEXPECTED, INCONCLUSIVE or FAIL line ends the run; paste the table back. Do not start the bot-level demo until the table is read.
+0c. `unset DEMO_API_KEY DEMO_API_SECRET`.
+
 Setup (once)
 1. `python -m venv ~/mba-demo/venv && . ~/mba-demo/venv/bin/activate && pip install -e <checkout>`. Stop if pip fails.
 2. `python ops/testnet/isolated_demo.py setup --dir ~/mba-demo/state --pair BNB/USDT --capital 100`. Stop if it refuses the keys.
@@ -149,6 +154,8 @@ Results table to paste back whole
 
 | Step | Result (PASS / FAIL / not observed) | Evidence (log line, DB field, exchange state) |
 |---|---|---|
+| 0 state check, case 1 (target fires): which filled; target and stop state (bot and raw); bot reason | | |
+| 0 state check, case 2 (stop fires): same fields | | |
 | 4.1 stop before target | | |
 | 4.2 target placed, read back | | |
 | 4.3 target fill books once | | |
@@ -195,6 +202,7 @@ Read from code (file and line at ec6bc66):
 - trader.py:162 and :177 main path handles demo; trader.py:2503-2508 and :2544-2547 recovery paths do not.
 - account.py (about :760 to :860) demo-credential routes check keys with `fetch_balance` on a sandbox client.
 - exchange_target.py log lines as quoted in section 4.
+- Section 9: exchange_target.py `reason_when_flat`; lifecycle.py:1436-1440 (stop rule); venue.py:997-1015 (`closed` becomes `triggered`, other statuses pass through) and :1033-1049 (`get_protection`); `signal_already_used` keys on the two take-profit reasons.
 
 Not verified:
 - That the python-dotenv version on your machine honors `PYTHON_DOTENV_DISABLED`.
@@ -203,4 +211,33 @@ Not verified:
 - That the billing and other background loops are no-ops in the isolated database.
 - The bot process opens no listening port: found by search, not by running.
 - The interactive `setup` prompt (only its parts are tested).
+- What Binance returns for a fired algo order (section 9): unknown until the state check is run.
 - The Binance weight cap quoted in section 5, and every Binance behaviour in this plan, until read from the official page or proven on demo.
+
+## 9. Open risk: the reason for a close depends on the state Binance reports for the fired order
+
+What the code does (read at ec6bc66):
+- `exchange_target.reason_when_flat` (exchange_target.py, in "closes") returns `take_profit_market` only when `venue.get_protection(KIND_FUTURES_TARGET, target id)` returns a state of `filled` or `triggered`, the stop did not fire, and the trade owns a target. Any other answer, an exception, or "not found" returns None.
+- `lifecycle.reconcile_trade` (lifecycle.py:1436-1440) books `exchange_stop_triggered` only when the stop's state is `filled` or `triggered`, otherwise `externally_closed`. Then `reason_when_flat` may relabel it as the target.
+- `FuturesVenue._protection_from` (venue.py:997-1015) maps the ccxt status `closed` to `triggered` and passes every other status through unchanged (`canceled`, `expired`, `open`, ...).
+- `FuturesVenue.get_protection` (venue.py:1033-1049) asks `fetch_order` with `trigger=True` and `clientAlgoId`. `OrderNotFound` or `BadRequest` leads to a scan of the open conditional orders, then to None. Its own comment says Binance answers unknown OR completed algo ids with a generic error.
+- The fresh-signal rule keys on `take_profit_market` and `take_profit_immediate` only (exchange_target.py, `signal_already_used`), so a take-profit close booked `externally_closed` does not block a same-candle re-entry, and the owner's records carry the wrong reason.
+
+What the owner's two runs of `check_exchange_take_profit.py` showed: Binance removed the other closePosition order itself, and the script printed "one of them (or both) filled" without saying which and without reading either order's final state. Nothing in the repository shows what the algo-order query returns after a conditional order fires. Not verified.
+
+The check: `ops/testnet/check_exchange_target_states.py` (step 0 of the run sheet). Two cases with one minimum position each: the target fires, then the stop fires. It places both orders through the bot's own venue methods (`place_protection`, `place_take_profit`) with the bot's own client-id format. After the position is flat it prints, per case:
+1. which order filled and how that was decided: the closing fill from the account's trade history (`venue.realized_exit`), compared with the two trigger prices (the nearer trigger wins; "unknown" when no fill is found or both are equally near);
+2. both orders as the bot reads them (`venue.get_protection`: state, filled, average, or "not found");
+3. both orders raw (`fetch_order` on the algo route): the `status` field and the raw `info`;
+4. what the bot's reason logic returns (`reason_when_flat` for the target; the stop rule of lifecycle.py:1439-1440) against what the evidence says it should be, as PASS or FAIL.
+
+How to read the result:
+- Both cases PASS: Binance reports the fired order as filled or triggered; the current logic labels both closes correctly on demo.
+- A FAIL names the state the fired order reads (canceled, expired, finished, not found). Then the current logic books `externally_closed` for a close the bot itself placed, on demo at least.
+
+Proposed fix if it fails (not implemented in this card; a separate card, "Card T"):
+- In `reason_when_flat` and in the stop branch of `reconcile_trade`, when the position is flat and the fired order's state is not filled or triggered, decide from the closing fill the bot already reads for pricing (`realized_exit`): a closing fill at or beyond the stored `target_price` (long: at or above, short: at or below, within one tick of tolerance) gives `take_profit_market`; a fill at or beyond the stored stop price gives `exchange_stop_triggered`; a fill in between gives `externally_closed` (a hand close). If the raw status shown by the check separates "fired" from "removed", prefer it and use the fill only as the tie-break.
+- Open question for the owner: a hand close at the target price cannot be told from a target fill by price alone. Conservative choice: label it `take_profit_market` so the fresh-signal rule applies (the safer side for re-entry), or `externally_closed` (the safer side for the records). Recommend the first, since the gate only delays a re-entry by one candle.
+- Tests for that card: fired target reads canceled, expired, not found; fired stop the same; both fired in one round; hand close mid-range; fill missing (stay `externally_closed` and log it); the fresh-signal gate applies after a target close read as canceled; mutations for each branch.
+
+Not verified: that the closing fill is returned by the trade history on demo within the check's 3 second settle time (the check prints "unknown" when it is not), and that the fills carry no extra fill from another order on the same symbol (the check requires a flat symbol with no open orders, so none is expected).

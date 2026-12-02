@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Owner-run check on Binance Futures DEMO TRADING (the testnet) ONLY: what state does Binance report for a stop and a take-profit order AFTER one of them fired and the position is flat?
+
+Why it exists (docs/safety/exchange_take_profit_demo_plan.md, section 9): the bot labels a close `take_profit_market` only when `venue.get_protection` returns the state `filled` or `triggered` for the target
+(exchange_target.reason_when_flat), and `exchange_stop_triggered` only when the stop reads `filled` or `triggered` (lifecycle.py, reconcile_trade). Nothing in the repository shows what Binance's algo-order query returns
+after a conditional order fires and Binance removes the other closePosition order. If it returns canceled, expired, finished or "not found", the close is booked `externally_closed` and the fresh-signal rule does not apply.
+
+    export DEMO_API_KEY=...        # a Binance Futures DEMO key, typed or pasted by you in your own shell
+    export DEMO_API_SECRET=...
+    python ops/testnet/check_exchange_target_states.py [--symbol BNB/USDT] [--out report.txt]
+
+Same safety as check_exchange_take_profit.py: the keys are read ONLY from those two environment variables, never from arguments or files, never printed, logged or written to the report. The client comes from the bot's own
+`exchange.build_exchange_client(..., sandbox=True)`, which proves from the effective URL table that it routes ONLY to Binance Demo Trading. It refuses to start unless the symbol is flat with NO open order (plain or
+conditional), uses the minimum size, stops on the first unexpected result, cleans up (cancels what it placed, closes what it opened) and prints a plain results table.
+
+Two cases, one minimum position each, orders placed through the bot's own venue methods with the bot's own client-id format:
+  case 1: the TARGET fires (the target rests a few ticks above the price, the stop far below).
+  case 2: the STOP fires (the stop rests a few ticks below the price, the target far above).
+After the position is flat, for each case it prints:
+  * which order filled and how that was decided (the closing fill's price against the two trigger prices; the fills come from the account's trade history through the bot's own `venue.realized_exit`);
+  * the target and the stop as the BOT reads them: `venue.get_protection` -> state, filled, average (or "not found");
+  * the same two orders read RAW through the client (`fetch_order` with the algo-order route the bot uses): the raw status field and the raw `info` of the answer, so the mapping from Binance's status to the bot's state is visible;
+  * what the bot's reason logic returns for the case (`exchange_target.reason_when_flat` for the target; the stop rule of lifecycle.reconcile_trade for the stop) and what the bot SHOULD have returned.
+It says plainly when a final state is not `filled` or `triggered`. It changes no bot logic.
+Nothing here proves behaviour on the live system: the demo may differ from production.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import sys
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from check_exchange_take_profit import KEY_VAR, SECRET_VAR, Report, Unexpected, _describe  # noqa: E402  (reused unchanged: the same report, the same stop rule, the same key variables)
+
+FILLED_STATES = ("filled", "triggered")
+
+
+@dataclass
+class Options:
+    near: float = 0.0004  # the firing order rests this far (fraction) from the last price
+    far: float = 0.03  # the other order rests this far away
+    fill_wait: float = 180.0
+    recenter_every: float = 20.0
+    settle: float = 3.0  # seconds after the position is flat before the orders are read
+
+
+def _jsonable(v):
+    try:
+        return json.loads(json.dumps(v, default=str))
+    except Exception:  # noqa: BLE001
+        return str(v)
+
+
+def _short(v, limit: int = 600) -> str:
+    s = json.dumps(_jsonable(v), sort_keys=True)
+    return s if len(s) <= limit else s[:limit] + "...(cut)"
+
+
+async def raw_read(client, symbol: str, cid: str) -> dict:
+    """The order exactly as the bot's get_protection first asks for it (fetch_order, algo route), but WITHOUT the bot's mapping, so the raw status is visible."""
+    try:
+        raw = await client.fetch_order(cid, symbol, {"trigger": True, "clientAlgoId": cid})
+    except Exception as exc:  # noqa: BLE001
+        return {"error": type(exc).__name__, "detail": _describe(exc)}
+    if not isinstance(raw, dict):
+        return {"error": "unexpected shape", "detail": type(raw).__name__}
+    return {"status": raw.get("status"), "filled": raw.get("filled"), "average": raw.get("average"), "info": _jsonable(raw.get("info"))}
+
+
+def say_protection(p) -> str:
+    if p is None:
+        return "not found (get_protection returned None)"
+    return f"state={p.state} filled={p.filled} average={p.average}"
+
+
+def decide_filled(vwap: float | None, target_trigger: float, stop_trigger: float) -> tuple[str, str]:
+    """Which order closed the position, from the closing fill's price: the nearer trigger. Both ways of being unable to tell are reported as such."""
+    if vwap is None:
+        return "unknown", "no closing fill was found in the trade history"
+    dt, ds = abs(vwap - target_trigger), abs(vwap - stop_trigger)
+    why = f"closing fill vwap {vwap} vs target trigger {target_trigger} (distance {dt:.6g}) and stop trigger {stop_trigger} (distance {ds:.6g})"
+    if math.isclose(dt, ds, rel_tol=1e-9, abs_tol=1e-12):
+        return "unknown", why + "; equally near"
+    return ("target" if dt < ds else "stop"), why
+
+
+def stop_reason(stop_prot) -> str:
+    """The stop rule of lifecycle.reconcile_trade (lifecycle.py, the `position == 0` branch): the stop fired when its state is filled or triggered."""
+    fired = stop_prot is not None and stop_prot.state in FILLED_STATES
+    return "exchange_stop_triggered" if fired else "externally_closed"
+
+
+class Check:
+    def __init__(self, client, venue, report: Report, opts: Options, sleep):
+        self.client, self.venue, self.report, self.opts, self.sleep = client, venue, report, opts, sleep
+        self.symbol = venue.symbol
+        self.qty = 0.0
+        self.opened = False
+        self.mine: list[str] = []
+        self.results: dict[str, dict] = {}
+
+    async def last(self) -> float:
+        return float((await self.client.fetch_ticker(self.symbol))["last"])
+
+    async def position(self) -> float:
+        return abs(await self.venue.signed_position())
+
+    async def start(self) -> float:
+        await self.venue.prepare()
+        rules = self.venue._require_ready()
+        mode = await self.client.fetch_position_mode(self.symbol)
+        if isinstance(mode, dict) and mode.get("hedged"):
+            self.report.stop("start", "the account is in hedge mode; the bot supports one-way mode only. Nothing was sent.")
+        if await self.position() > 0:
+            self.report.stop("start", "there is already a position on this symbol. Nothing was sent.")
+        plain = await self.client.fetch_open_orders(self.symbol)
+        cond = await self.client.fetch_open_orders(self.symbol, None, None, {"trigger": True})
+        if plain or cond:
+            self.report.stop("start", f"{len(plain or [])} open order(s) and {len(cond or [])} conditional order(s) are on this symbol. Cancel them first. Nothing was sent.")
+        price = await self.last()
+        floor_qty = max(rules.min_qty, rules.market_min_qty, (rules.min_notional or 0.0) * 1.25 / price)
+        self.qty = float(f"{math.ceil(floor_qty / rules.step - 1e-9) * rules.step:.12g}")
+        self.report.add("start", "info", f"flat, one-way mode, no open orders; {self.symbol} at about {price}; minimum position {self.qty}")
+        return price
+
+    async def place_pair(self, trade, *, target_trigger: float, stop_trigger: float) -> tuple[str, str, float, float]:
+        """The bot's own stop path (venue.place_protection) and target path (venue.place_take_profit), with the bot's own client ids."""
+        from mba_bot import lifecycle
+        from mba_bot import exchange_target as et
+
+        stop_cid = lifecycle.client_id(trade, "stop", trade.stop_attempt)
+        tgt_cid = lifecycle.client_id(trade, "target", trade.target_seq)
+        s_trig = self.venue.round_stop(stop_trigger, side="long")
+        t_trig = self.venue.round_target(target_trigger, side="long")
+        self.mine += [stop_cid, tgt_cid]
+        await self.venue.place_protection(side="long", quantity=self.qty, stop_price=s_trig, client_id=stop_cid)
+        await self.venue.place_take_profit(side="long", trigger_price=t_trig, client_id=tgt_cid, working_type=et.WORKING_TYPE)
+        return stop_cid, tgt_cid, s_trig, t_trig
+
+    async def cancel_mine(self) -> None:
+        for cid in list(self.mine):
+            try:
+                await self.client.cancel_order(cid, self.symbol, {"clientOrderId": cid, "trigger": True})
+            except Exception:  # noqa: BLE001
+                pass
+        self.mine.clear()
+
+    async def hand_close(self, tag: str) -> None:
+        if not self.opened:
+            return
+        left = await self.position()
+        if left > 0:
+            await self.client.create_order(self.symbol, "market", "sell", left, None, {"reduceOnly": True, "clientOrderId": f"chkst-{tag}-{uuid.uuid4().hex[:12]}"})
+            await self.sleep(2.0)
+        self.opened = False
+
+    async def run_case(self, which: str) -> None:
+        """which is "target" or "stop": the order that is placed a few ticks from the price."""
+        from mba_bot import exchange_target as et
+        from mba_bot import venue as venue_mod
+
+        o = self.opts
+        label = f"case {1 if which == 'target' else 2} ({which} fires)"
+        trade = SimpleNamespace(id=str(uuid.uuid4()), side="long", stop_attempt=1, target_seq=1, target_price=None)
+        await self.client.create_order(self.symbol, "market", "buy", self.qty, None, {"clientOrderId": f"chkst-open-{uuid.uuid4().hex[:12]}"})
+        self.opened = True
+        if await self.position() <= 0:
+            self.report.stop(f"{label}: open", "the market order left no position")
+        entry_price = await self.last()
+        t0 = time.time()
+        last_center = -1e9
+        placed: tuple[str, str, float, float] | None = None
+        while time.time() - t0 < o.fill_wait:
+            if await self.position() == 0:
+                break
+            if time.time() - last_center >= o.recenter_every:
+                await self.cancel_mine()
+                trade.stop_attempt += 1  # a cancelled id is never reused
+                trade.target_seq += 1
+                price = await self.last()
+                if which == "target":
+                    placed = await self.place_pair(trade, target_trigger=price * (1 + o.near), stop_trigger=price * (1 - o.far))
+                else:
+                    placed = await self.place_pair(trade, target_trigger=price * (1 + o.far), stop_trigger=price * (1 - o.near))
+                trade.target_price = placed[3]
+                last_center = time.time()
+            await self.sleep(2.0)
+        if await self.position() != 0 or placed is None:
+            self.report.add(label, "INCONCLUSIVE", f"neither trigger was reached in {o.fill_wait:.0f} s; run it again. Nothing is wrong with the design from this.")
+            raise Unexpected(label)
+        stop_cid, tgt_cid, s_trig, t_trig = placed
+        trade.target_seq = int(tgt_cid.rsplit("g", 1)[1])
+        await self.sleep(o.settle)
+        fills = await self.venue.realized_exit(side="long", since_ms=int(t0 * 1000) - 5000, max_quantity=self.qty)
+        vwap = fills[1] if fills else None
+        filled_which, how = decide_filled(vwap, t_trig, s_trig)
+        tgt_prot = await self.venue.get_protection(kind=venue_mod.KIND_FUTURES_TARGET, client_id=tgt_cid)
+        stop_prot = await self.venue.get_protection(kind=None, client_id=stop_cid)
+        tgt_raw = await raw_read(self.client, self.symbol, tgt_cid)
+        stop_raw = await raw_read(self.client, self.symbol, stop_cid)
+        ctx = SimpleNamespace(venue=self.venue)
+        stop_fired = stop_prot is not None and stop_prot.state in FILLED_STATES
+        reason_t = await et.reason_when_flat(ctx, trade, stop_fired=stop_fired)
+        bot_reason = reason_t or stop_reason(stop_prot)
+        should = "take_profit_market" if filled_which == "target" else "exchange_stop_triggered" if filled_which == "stop" else "(cannot tell)"
+        ok = bot_reason == should
+        resting = await self._resting_ids()
+        self.results[which] = {"filled": filled_which, "bot_reason": bot_reason, "should": should, "target_state": tgt_prot.state if tgt_prot else None, "stop_state": stop_prot.state if stop_prot else None}
+        self.report.add(f"{label}: which order filled", "info", f"{filled_which}. Decided from: {how}. Entry about {entry_price}.")
+        self.report.add(f"{label}: target as the bot reads it", "info", say_protection(tgt_prot))
+        self.report.add(f"{label}: stop as the bot reads it", "info", say_protection(stop_prot))
+        self.report.add(f"{label}: target raw", "info", f"status={tgt_raw.get('status')!r} error={tgt_raw.get('error')!r} filled={tgt_raw.get('filled')} average={tgt_raw.get('average')} info={_short(tgt_raw.get('info') or tgt_raw.get('detail'))}")
+        self.report.add(f"{label}: stop raw", "info", f"status={stop_raw.get('status')!r} error={stop_raw.get('error')!r} filled={stop_raw.get('filled')} average={stop_raw.get('average')} info={_short(stop_raw.get('info') or stop_raw.get('detail'))}")
+        self.report.add(f"{label}: still resting afterwards", "info", ", ".join(resting) if resting else "nothing of this check rests")
+        self.report.add(f"{label}: the bot's reason logic", "PASS" if ok else "FAIL", f"returns {bot_reason}; the evidence says {should}")
+        if not ok:
+            fired_state = tgt_prot.state if (filled_which == "target" and tgt_prot) else stop_prot.state if (filled_which == "stop" and stop_prot) else "not found"
+            self.report.add(
+                f"{label}: PROPOSED FIX", "FAIL",
+                f"the order that fired reads as '{fired_state}', not filled or triggered, so the bot would book '{bot_reason}'. Do not rely on get_protection's state alone. Decide the reason from the closing fill (price against the two trigger prices, as above), "
+                "or from the raw status shown above if it separates fired from removed. See the plan, section 9, for the proposed card.",
+            )
+        await self.cancel_mine()
+        await self.hand_close(f"c{which}")
+
+    async def _resting_ids(self) -> list[str]:
+        rows = await self.client.fetch_open_orders(self.symbol, None, None, {"trigger": True})
+        return [str(o.get("clientOrderId")) for o in rows or [] if isinstance(o, dict) and str(o.get("clientOrderId") or "") in set(self.mine)]
+
+
+async def run_check(client, venue, report: Report, *, confirm=None, sleep=asyncio.sleep, opts: Options | None = None) -> bool:
+    """Both cases against `client` (a demo client). True when both finished, the bot's reason logic agreed with the evidence in both, and nothing is left behind. Stops at the first unexpected result."""
+    chk = Check(client, venue, report, opts or Options(), sleep)
+    finished = False
+    try:
+        await chk.start()
+        if confirm is not None and not confirm(chk.symbol, chk.qty):
+            report.add("start", "info", "stopped by you before any order")
+            return False
+        await chk.run_case("target")
+        await chk.run_case("stop")
+        finished = True
+    except Unexpected:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        report.add("ERROR", "UNEXPECTED", f"the check stopped early: {type(exc).__name__}; cleaning up")
+    finally:
+        await chk.cancel_mine()
+        try:
+            await chk.hand_close("final")
+        except Exception as exc:  # noqa: BLE001
+            report.add("CLEANUP", "UNEXPECTED", f"could not close the position: {type(exc).__name__}; close it in the Demo Trading app")
+    clean = False
+    try:
+        flat = await chk.position() == 0
+        rest = await client.fetch_open_orders(chk.symbol, None, None, {"trigger": True})
+        mine = [o for o in rest or [] if isinstance(o, dict) and str(o.get("clientOrderId") or "").startswith("mba")]
+        for o in mine:  # an order of this check that still rests is cancelled by its id
+            cid = str(o.get("clientOrderId"))
+            try:
+                await client.cancel_order(cid, chk.symbol, {"clientOrderId": cid, "trigger": True})
+            except Exception:  # noqa: BLE001
+                pass
+        rest = await client.fetch_open_orders(chk.symbol, None, None, {"trigger": True})
+        left = [str(o.get("clientOrderId")) for o in rest or [] if isinstance(o, dict) and str(o.get("clientOrderId") or "").startswith("mba")]
+        report.add("final", "info", f"position {'flat' if flat else 'NOT FLAT'}; this check's conditional orders: {', '.join(left) if left else 'none'}")
+        clean = flat and not left
+    except Exception as exc:  # noqa: BLE001
+        report.add("final", "UNEXPECTED", f"could not read the final state ({type(exc).__name__}); check the Demo Trading app")
+    agreed = finished and all(r["bot_reason"] == r["should"] for r in chk.results.values())
+    return finished and clean and agreed
+
+
+async def _main(args) -> int:
+    from mba_bot import exchange, log_safety
+    from mba_bot import venue as venue_mod
+
+    log_safety.quiet_http_client_logs()
+    key, secret = os.environ.get(KEY_VAR, "").strip(), os.environ.get(SECRET_VAR, "").strip()
+    if not key or not secret:
+        print(f"Set {KEY_VAR} and {SECRET_VAR} in your shell (Binance Futures DEMO keys) and run again. Nothing was done.")
+        return 2
+    client = exchange.build_exchange_client(exchange="binance", market_type="futures", api_key=key, api_secret=secret, sandbox=True)
+    del key, secret
+    venue = venue_mod.build_venue(client, market_type="futures", pair=args.symbol, entries_allowed=True)
+    report = Report()
+
+    def confirm(sym, qty):
+        return input(f"Open two minimum positions of {qty} on {sym} on the DEMO system, one after the other? Type yes: ").strip().lower() == "yes"
+
+    print("This checks Binance Futures DEMO TRADING only.")
+    try:
+        ok = await run_check(client, venue, report, confirm=confirm)
+    finally:
+        await client.close()
+    print("\n=== RESULTS (no key, no signature, no request) ===")
+    print(report.table())
+    print(f"\nFinished clean and the bot's reason logic matched the evidence in both cases: {'yes' if ok else 'NO: read the FAIL, UNEXPECTED or INCONCLUSIVE lines, and check the Demo Trading app'}")
+    print("Reminder: the demo system may differ from production.")
+    if args.out:
+        Path(args.out).write_text(report.table() + "\n")
+        print(f"Results written to {args.out}")
+    return 0 if ok else 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Binance Futures Demo Trading check of the final order states after a stop or a take-profit fires. Keys come from DEMO_API_KEY and DEMO_API_SECRET only.")
+    ap.add_argument("--symbol", default="BNB/USDT", help="pair in the platform's style (default BNB/USDT)")
+    ap.add_argument("--out", default=None, help="also write the results table to this file")
+    return asyncio.run(_main(ap.parse_args(argv)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,165 @@
+"""The owner-run check of the final order states (ops/testnet/check_exchange_target_states.py), driven here against the FAKE exchange only.
+
+PROVES: both cases run (the target fires, then the stop fires), each with orders placed through the bot's own venue methods; the final state of both orders is read through venue.get_protection and raw; the check says which
+order filled and how it decided; it reports the bot's reason logic against the evidence, and a FAIL with a proposed fix when the fired order does not read filled or triggered; it refuses to start on a position or an open
+order; it leaves the position flat with nothing resting; keys come only from the two environment variables and are never printed.
+DOES NOT PROVE: anything about Binance. What Binance returns after an order fires is exactly what the owner's run answers."""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import sys
+from pathlib import Path
+
+import pytest
+from helpers_live import futures_client
+
+from mba_bot import venue as venue_mod
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "ops" / "testnet"))
+import check_exchange_target_states as chk  # noqa: E402
+from check_exchange_take_profit import Report  # noqa: E402
+
+FAST = chk.Options(near=0.0004, far=0.03, fill_wait=60.0, recenter_every=0.0, settle=0.0)
+
+
+def make(client):
+    return venue_mod.build_venue(client, market_type="futures", pair="BTC/USDT", entries_allowed=True)
+
+
+def mover(client, i):
+    """Fire whichever order rests within 0.1 percent of the price; once flat, remove the other closePosition order, as Binance did in the owner's runs."""
+    if client.position == 0:
+        for o in client.orders.values():
+            if o["conditional"] and o["status"] == "open":
+                o["status"] = "canceled"
+        return
+    for o in client.orders.values():
+        if o["conditional"] and o["status"] == "open" and abs(o["trigger"] - client.price) / client.price < 0.001:
+            client.move_price(client.price * (1.002 if o.get("is_target") else 0.998))
+            return
+
+
+def run(client, *, opts=FAST):
+    report = Report(say=lambda *_: None)
+
+    async def sleep(_):
+        mover(client, 0)
+
+    ok = asyncio.run(chk.run_check(client, make(client), report, sleep=sleep, opts=opts))
+    return ok, report
+
+
+def table(report):
+    return {s: (r, o) for s, r, o in report.rows}
+
+
+def test_both_cases_run_and_the_bot_reads_filled_or_triggered():
+    client = futures_client(price=100.0)
+    ok, report = run(client)
+    t = table(report)
+    assert ok is True
+    assert "target" in t["case 1 (target fires): which order filled"][1].split(".")[0]
+    assert "stop" in t["case 2 (stop fires): which order filled"][1].split(".")[0]
+    assert "state=triggered" in t["case 1 (target fires): target as the bot reads it"][1]
+    assert "state=triggered" in t["case 2 (stop fires): stop as the bot reads it"][1]
+    assert "state=canceled" in t["case 1 (target fires): stop as the bot reads it"][1]  # the other order, removed by the exchange
+    assert t["case 1 (target fires): the bot's reason logic"] == ("PASS", "returns take_profit_market; the evidence says take_profit_market")
+    assert t["case 2 (stop fires): the bot's reason logic"] == ("PASS", "returns exchange_stop_triggered; the evidence says exchange_stop_triggered")
+    assert "status='closed'" in t["case 1 (target fires): target raw"][1] and "status='canceled'" in t["case 1 (target fires): stop raw"][1]
+    assert "decided from" in t["case 1 (target fires): which order filled"][1].lower()
+    assert client.position == 0 and not [o for o in client.orders.values() if o["conditional"] and o["status"] == "open"]
+    assert t["final"][1].startswith("position flat")
+
+
+def test_orders_are_placed_through_the_bots_own_ids_and_routes():
+    client = futures_client(price=100.0)
+    run(client)
+    creates = [c for c in client.calls if c[0] == "create_order" and c[2] == "market" and c[4] is None]
+    assert creates and all("closePosition" in c[6] for c in creates)
+    ids = [o["client_id"] for o in client.orders.values() if o["conditional"]]
+    assert ids and all(i.startswith("mba") and i[27] in "sg" for i in ids)  # mba + 24 hex + role letter
+
+
+def test_a_fired_target_that_reads_canceled_is_a_fail_with_a_proposed_fix(monkeypatch):
+    client = futures_client(price=100.0)
+    original = client._fire_futures_stop
+
+    def fire_then_forget(order):
+        original(order)
+        if order.get("is_target"):
+            order["status"] = "canceled"  # what the bot must not rely on: a fired target that Binance reports as removed
+
+    monkeypatch.setattr(client, "_fire_futures_stop", fire_then_forget)
+    ok, report = run(client)
+    t = table(report)
+    assert ok is False
+    assert t["case 1 (target fires): the bot's reason logic"][0] == "FAIL" and "returns externally_closed; the evidence says take_profit_market" in t["case 1 (target fires): the bot's reason logic"][1]
+    assert t["case 1 (target fires): PROPOSED FIX"][0] == "FAIL" and "closing fill" in t["case 1 (target fires): PROPOSED FIX"][1] and "'canceled'" in t["case 1 (target fires): PROPOSED FIX"][1]
+    assert client.position == 0 and not [o for o in client.orders.values() if o["conditional"] and o["status"] == "open"]
+
+
+def test_a_fired_stop_that_reads_expired_is_a_fail(monkeypatch):
+    client = futures_client(price=100.0)
+    original = client._fire_futures_stop
+
+    def fire_then_expire(order):
+        original(order)
+        if not order.get("is_target"):
+            order["status"] = "expired"
+
+    monkeypatch.setattr(client, "_fire_futures_stop", fire_then_expire)
+    ok, report = run(client)
+    t = table(report)
+    assert ok is False and t["case 2 (stop fires): the bot's reason logic"][0] == "FAIL" and "returns externally_closed; the evidence says exchange_stop_triggered" in t["case 2 (stop fires): the bot's reason logic"][1]
+
+
+def test_decide_filled_from_the_closing_price():
+    assert chk.decide_filled(101.0, 101.0, 97.0)[0] == "target"
+    assert chk.decide_filled(97.1, 101.0, 97.0)[0] == "stop"
+    assert chk.decide_filled(None, 101.0, 97.0)[0] == "unknown"
+    assert chk.decide_filled(99.0, 101.0, 97.0)[0] == "unknown"  # equally near: it says so
+
+
+def test_it_refuses_to_start_on_a_position_or_an_open_order_and_sends_nothing():
+    client = futures_client(price=100.0)
+    asyncio.run(client.create_order("BTC/USDT:USDT", "market", "buy", 0.01, None, {"clientOrderId": "pre-existing"}))
+    before = len(client.calls)
+    ok, report = run(client)
+    assert ok is False and table(report)["start"][0] == "UNEXPECTED" and not any(c[0] == "create_order" for c in client.calls[before:])
+    client2 = futures_client(price=100.0)
+    asyncio.run(client2.create_order("BTC/USDT:USDT", "market", "sell", 0.01, None, {"stopLossPrice": 90.0, "clientOrderId": "someone-else", "reduceOnly": True, "workingType": "MARK_PRICE"}))
+    before = len(client2.calls)
+    ok, report = run(client2)
+    assert ok is False and "conditional order" in table(report)["start"][1] and not any(c[0] == "create_order" for c in client2.calls[before:])
+
+
+def test_a_fill_that_never_comes_is_inconclusive_and_cleaned_up():
+    client = futures_client(price=100.0)
+    report = Report(say=lambda *_: None)
+
+    async def sleep(_):
+        return None
+
+    ok = asyncio.run(chk.run_check(client, make(client), report, sleep=sleep, opts=chk.Options(fill_wait=0.0, recenter_every=0.0, settle=0.0)))
+    assert ok is False and client.position == 0 and not [o for o in client.orders.values() if o["conditional"] and o["status"] == "open"]
+
+
+def test_keys_come_only_from_the_environment_and_are_never_printed(monkeypatch, capsys):
+    src = inspect.getsource(chk)
+    assert "getpass" not in src and "--key" not in src and "--secret" not in src and "sandbox=True" in src and "build_exchange_client" in src
+    monkeypatch.delenv(chk.KEY_VAR, raising=False)
+    monkeypatch.delenv(chk.SECRET_VAR, raising=False)
+    assert chk.main([]) == 2 and "Nothing was done" in capsys.readouterr().out
+    monkeypatch.setenv(chk.KEY_VAR, "SECRETKEYVALUE123")
+    monkeypatch.setenv(chk.SECRET_VAR, "SECRETSECRETVALUE456")
+
+    def refuse(**kw):
+        raise RuntimeError("stop before any network")
+
+    monkeypatch.setattr("mba_bot.exchange.build_exchange_client", refuse)
+    with pytest.raises(RuntimeError):
+        chk.main([])
+    out = capsys.readouterr().out
+    assert "SECRETKEYVALUE123" not in out and "SECRETSECRETVALUE456" not in out
