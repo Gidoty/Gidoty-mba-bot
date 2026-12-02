@@ -163,3 +163,57 @@ def test_keys_come_only_from_the_environment_and_are_never_printed(monkeypatch, 
         chk.main([])
     out = capsys.readouterr().out
     assert "SECRETKEYVALUE123" not in out and "SECRETSECRETVALUE456" not in out
+
+
+# --- the two options -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("args", [["--near", "0.0001"], ["--near", "0.006"], ["--wait", "10"], ["--wait", "1000"], ["--near", "0"], ["--wait", "-5"]])
+def test_values_outside_the_range_are_refused_before_any_request(monkeypatch, capsys, args):
+    monkeypatch.setenv(chk.KEY_VAR, "SECRETKEYVALUE123")
+    monkeypatch.setenv(chk.SECRET_VAR, "SECRETSECRETVALUE456")
+
+    def boom(**kw):
+        raise AssertionError("a client was built")
+
+    monkeypatch.setattr("mba_bot.exchange.build_exchange_client", boom)
+    assert chk.main(args) == 2
+    out = capsys.readouterr().out
+    assert "Nothing was done" in out and ("--near" in out or "--wait" in out) and "SECRETKEYVALUE123" not in out
+
+
+def test_the_defaults_are_unchanged_and_the_limits_are_accepted():
+    assert chk.Options.near == 0.0004 and chk.Options.fill_wait == 180.0
+    for near, wait in ((0.0002, 30), (0.005, 900), (0.0004, 180)):
+        assert chk.validate_options(near, wait) is None
+
+
+def test_the_values_used_are_printed_in_the_results_table():
+    client = futures_client(price=100.0)
+    ok, report = run(client, opts=chk.Options(near=0.0007, fill_wait=60.0, recenter_every=0.0, settle=0.0))
+    assert "--near 0.0007" in table(report)["options"][1] and "--wait 60" in table(report)["options"][1]
+
+
+def test_no_trigger_is_ever_placed_closer_than_two_ticks():
+    t, s, changed = chk.guard_triggers(100.0, 100.001, 99.999, 0.01)
+    assert changed and t == pytest.approx(100.02) and s == pytest.approx(99.98)
+    t, s, changed = chk.guard_triggers(100.0, 100.04, 97.0, 0.01)
+    assert not changed and (t, s) == (100.04, 97.0)
+
+
+def test_with_the_smallest_near_every_placed_trigger_stays_away_from_the_price():
+    client = futures_client(price=100.0)
+    placed = []
+    original = client.create_order
+
+    async def spy(symbol, type_, side, amount, price=None, params=None):
+        params = params or {}
+        if params.get("closePosition"):
+            placed.append((params.get("takeProfitPrice") or params.get("stopLossPrice"), client.price))
+        return await original(symbol, type_, side, amount, price, params)
+
+    client.create_order = spy
+    ok, report = run(client, opts=chk.Options(near=0.0002, fill_wait=60.0, recenter_every=0.0, settle=0.0))
+    assert placed
+    for trig, price in placed:
+        assert abs(trig - price) / price > 0.0001  # never at the price itself

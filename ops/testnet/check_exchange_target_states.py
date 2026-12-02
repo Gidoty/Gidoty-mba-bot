@@ -97,6 +97,29 @@ def decide_filled(vwap: float | None, target_trigger: float, stop_trigger: float
     return ("target" if dt < ds else "stop"), why
 
 
+NEAR_MIN, NEAR_MAX = 0.0002, 0.005
+WAIT_MIN, WAIT_MAX = 30.0, 900.0
+MIN_GAP_TICKS = 2  # a trigger is never placed closer than this to the last price: Binance refuses a trigger that is already met (-2021, -4142)
+
+
+def validate_options(near: float, wait: float) -> str | None:
+    """A plain message when a value is outside its range (checked before any request), else None."""
+    if not (NEAR_MIN <= near <= NEAR_MAX):
+        return f"--near must be between {NEAR_MIN} and {NEAR_MAX} (a fraction of the price: 0.0004 is 0.04 percent); you gave {near}. Nothing was done."
+    if not (WAIT_MIN <= wait <= WAIT_MAX):
+        return f"--wait must be between {WAIT_MIN:.0f} and {WAIT_MAX:.0f} seconds; you gave {wait:g}. Nothing was done."
+    return None
+
+
+def guard_triggers(price: float, target: float, stop: float, tick: float) -> tuple[float, float, bool]:
+    """The immediate-trigger guard: the target stays at least MIN_GAP_TICKS above the last price and the stop at least MIN_GAP_TICKS below it (long position), so Binance cannot refuse either as already met.
+    Returns (target, stop, changed)."""
+    gap = MIN_GAP_TICKS * tick
+    t = max(target, price + gap)
+    st = min(stop, price - gap)
+    return t, st, (t != target or st != stop)
+
+
 def stop_reason(stop_prot) -> str:
     """The stop rule of lifecycle.reconcile_trade (lifecycle.py, the `position == 0` branch): the stop fired when its state is filled or triggered."""
     fired = stop_prot is not None and stop_prot.state in FILLED_STATES
@@ -111,6 +134,7 @@ class Check:
         self.opened = False
         self.mine: list[str] = []
         self.results: dict[str, dict] = {}
+        self.widened_noted = False
 
     async def last(self) -> float:
         return float((await self.client.fetch_ticker(self.symbol))["last"])
@@ -191,10 +215,16 @@ class Check:
                 trade.stop_attempt += 1  # a cancelled id is never reused
                 trade.target_seq += 1
                 price = await self.last()
+                tick = self.venue._require_ready().tick
+                want_t, want_s = (price * (1 + o.near), price * (1 - o.far)) if which == "target" else (price * (1 + o.far), price * (1 - o.near))
+                want_t, want_s, widened = guard_triggers(price, want_t, want_s, tick)
+                if widened and not self.widened_noted:
+                    self.widened_noted = True
+                    self.report.add(label, "info", f"a trigger was moved to {MIN_GAP_TICKS} ticks from the last price {price} so Binance cannot refuse it as already met")
                 if which == "target":
-                    placed = await self.place_pair(trade, target_trigger=price * (1 + o.near), stop_trigger=price * (1 - o.far))
+                    placed = await self.place_pair(trade, target_trigger=want_t, stop_trigger=want_s)
                 else:
-                    placed = await self.place_pair(trade, target_trigger=price * (1 + o.far), stop_trigger=price * (1 - o.near))
+                    placed = await self.place_pair(trade, target_trigger=want_t, stop_trigger=want_s)
                 trade.target_price = placed[3]
                 last_center = time.time()
             await self.sleep(2.0)
@@ -246,6 +276,7 @@ async def run_check(client, venue, report: Report, *, confirm=None, sleep=asynci
     chk = Check(client, venue, report, opts or Options(), sleep)
     finished = False
     try:
+        report.add("options", "info", f"--near {chk.opts.near:g} (triggers {chk.opts.near * 100:.3g} percent from the price), --wait {chk.opts.fill_wait:g} s per case")
         await chk.start()
         if confirm is not None and not confirm(chk.symbol, chk.qty):
             report.add("start", "info", "stopped by you before any order")
@@ -303,7 +334,7 @@ async def _main(args) -> int:
 
     print("This checks Binance Futures DEMO TRADING only.")
     try:
-        ok = await run_check(client, venue, report, confirm=confirm)
+        ok = await run_check(client, venue, report, confirm=confirm, opts=Options(near=args.near, fill_wait=args.wait))
     finally:
         await client.close()
     print("\n=== RESULTS (no key, no signature, no request) ===")
@@ -320,7 +351,14 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Binance Futures Demo Trading check of the final order states after a stop or a take-profit fires. Keys come from DEMO_API_KEY and DEMO_API_SECRET only.")
     ap.add_argument("--symbol", default="BNB/USDT", help="pair in the platform's style (default BNB/USDT)")
     ap.add_argument("--out", default=None, help="also write the results table to this file")
-    return asyncio.run(_main(ap.parse_args(argv)))
+    ap.add_argument("--near", type=float, default=Options.near, help=f"how far the firing order rests from the price, as a fraction ({NEAR_MIN} to {NEAR_MAX}; default {Options.near}). A larger value fires sooner on a quiet market.")
+    ap.add_argument("--wait", type=float, default=Options.fill_wait, help=f"seconds each case waits for a trigger ({WAIT_MIN:.0f} to {WAIT_MAX:.0f}; default {Options.fill_wait:.0f})")
+    args = ap.parse_args(argv)
+    problem = validate_options(args.near, args.wait)
+    if problem:
+        print(problem)
+        return 2
+    return asyncio.run(_main(args))
 
 
 if __name__ == "__main__":
