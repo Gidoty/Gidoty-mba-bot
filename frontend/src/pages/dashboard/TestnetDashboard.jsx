@@ -112,7 +112,7 @@ export default function TestnetDashboard({ account, onAccountChanged }) {
                   title="Open test position"
                   L={L}
                   unit={unit}
-                  position={{ side: t.side, entry_price: t.entry_price, stop_loss_price: t.stop_loss_price, quantity: t.quantity, opened_at: t.opened_at, current_price: null, unrealized_pnl: null }}
+                  position={{ side: t.side, entry_price: t.entry_price, stop_loss_price: t.stop_loss_price, quantity: t.quantity, original_quantity: t.original_quantity, remaining_quantity: t.remaining_quantity, closed_quantity: t.closed_quantity, banked_pnl: t.banked_pnl, opened_at: t.opened_at, current_price: null, unrealized_pnl: null }}
                 />
               ))
             )}

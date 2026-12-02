@@ -171,6 +171,13 @@ def test_position_reports_no_position_when_nothing_open():
             "unrealized_pnl": None,
             "opened_at": None,
             "protected": None,
+            # additive take-profit display fields (Card M): null when nothing has closed
+            "original_quantity": None,
+            "remaining_quantity": None,
+            "closed_quantity": None,
+            "banked_pnl": None,
+            "total_pnl": None,
+            "pnl_if_stopped": None,
         }
 
 

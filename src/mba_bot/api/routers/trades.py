@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from ... import pnl_labels
 from ...db import list_trades_for_account
 from ...models import NON_TERMINAL_TRADE_STATUSES, Customer, Trade
+from ...partial_close import figures_for_trades
 from ..deps import get_current_customer, get_db
 from ..schemas import TradeOut, TradesSummaryOut
 
@@ -40,7 +41,16 @@ def list_trades(
     keeps getting every trade, same as before this filter existed - the
     Testnet and Live pages are the only callers that need to pass it."""
     account = _account_or_404(customer)
-    return _filter_is_paper(list_trades_for_account(db, account.id), is_paper, is_demo)
+    trades = _filter_is_paper(list_trades_for_account(db, account.id), is_paper, is_demo)
+    out = [TradeOut.model_validate(t) for t in trades]
+    # Open trades that already closed a part at a take-profit level carry the extra fields (partial_close.py); every other trade is returned exactly as before.
+    live = [t for t in trades if t.status in NON_TERMINAL_TRADE_STATUSES]
+    partial = figures_for_trades(db, live)
+    for t, o in zip(trades, out):
+        p = partial.get(str(t.id))
+        if p is not None:
+            o.original_quantity, o.remaining_quantity, o.closed_quantity, o.banked_pnl, o.pnl_if_stopped = p.original_quantity, p.remaining_quantity, p.closed_quantity, p.banked_pnl, p.pnl_if_stopped
+    return out
 
 
 def _pnl_since(closed_trades: list[Trade], *, cutoff: datetime | None) -> float:

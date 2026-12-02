@@ -1,5 +1,6 @@
 import { dayMonthTime, fmt, signed } from "../../lib/format.js";
 import { LABELS, PRICE_MOVE_NOTE, R_NOTE, formatPriceMove, formatR } from "../../lib/openPositions.js";
+import { closedLine, partialView } from "../../lib/partialClose.js";
 import { fmtPrice, positionView } from "../../lib/position.js";
 import { Card, CardTitle, EmptyState, Pill } from "../ui.jsx";
 
@@ -9,6 +10,7 @@ import { Card, CardTitle, EmptyState, Pill } from "../ui.jsx";
 export default function PositionCard({ position, L, unit, title = "Open position", badge = null }) {
   const { entry_price: entry, stop_loss_price: stop, current_price: now, quantity: qty, unrealized_pnl: unreal } = position;
   const v = positionView(position);
+  const part = partialView(position, now); // part already closed at a take-profit level: open quantity, banked, total (all before fees); no closed part gives today's values
   const { long, decimals } = v;
   const profitLocked = v.pnlIfStopped !== null && v.pnlIfStopped > 0;
 
@@ -30,7 +32,7 @@ export default function PositionCard({ position, L, unit, title = "Open position
         </span>
         <span className="ml-2 text-sm text-muted">{unit}</span>
       </p>
-      <p className="text-xs text-muted">{LABELS.unrealised}</p>
+      <p className="text-xs text-muted">{part.hasPartial ? "Unrealised result of the open part" : LABELS.unrealised}</p>
       {L.unrealized && unreal !== null && unreal !== undefined && <p className="text-sm text-muted">{L.unrealized}</p>}
 
       <Gauge long={long} entry={entry} stop={stop} now={now} decimals={decimals} />
@@ -72,9 +74,22 @@ export default function PositionCard({ position, L, unit, title = "Open position
             </span>
           )}
         </Item>
-        <Item label="Quantity">
-          <span className="font-mono">{qty ?? "-"}</span>
+        <Item label={part.hasPartial ? "Open quantity" : "Quantity"}>
+          <span className="font-mono">{part.hasPartial ? part.openQty : qty ?? "-"}</span>
+          {part.hasPartial && <span className="block text-muted">{closedLine(part)}</span>}
         </Item>
+        {part.hasPartial && (
+          <>
+            <Item label={`Banked so far${L.on ? ", before fees" : ""}`}>
+              <span className={`font-mono ${part.banked > 0 ? "text-pos" : part.banked < 0 ? "text-neg" : "text-muted"}`}>{signed(part.banked)} {unit}</span>
+            </Item>
+            <Item label={`Total, banked plus open${L.on ? ", before fees" : ""}`}>
+              {part.total === null ? "-" : (
+                <span className={`font-mono ${part.total > 0 ? "text-pos" : part.total < 0 ? "text-neg" : "text-muted"}`}>{signed(part.total)} {unit}</span>
+              )}
+            </Item>
+          </>
+        )}
         <Item label="Opened (UTC)">
           <span className="font-mono">{position.opened_at ? dayMonthTime(new Date(position.opened_at).getTime()) : "-"}</span>
         </Item>

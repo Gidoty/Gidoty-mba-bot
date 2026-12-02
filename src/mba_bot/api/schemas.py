@@ -433,6 +433,12 @@ class TradeOut(BaseModel):
     strategy_id: str | None = None
     # True for a DEMO trade (the demo runner). Live and paper screens exclude these.
     is_demo: bool = False
+    # Open trades only, additive: see PositionOut. Null when nothing has closed yet.
+    original_quantity: float | None = None  # the size the trade opened with (a paper trade's `quantity` already has the closed parts taken off)
+    remaining_quantity: float | None = None
+    closed_quantity: float | None = None
+    banked_pnl: float | None = None
+    pnl_if_stopped: float | None = None
 
     model_config = {"from_attributes": True}
 
@@ -517,6 +523,14 @@ class PositionOut(BaseModel):
     # verified. None for paper trades. Display-only - nothing in the API
     # lets a customer touch the protective order.
     protected: bool | None = None
+    # Additive: set only when part of the trade has already closed at a take-profit level (null otherwise, and on an older API). `quantity` is unchanged: the original size for live and demo trades, the open part for paper trades.
+    # Money is before fees, the same convention as the rest of the page.
+    original_quantity: float | None = None  # the size the trade opened with (a paper trade's `quantity` already has the closed parts taken off)
+    remaining_quantity: float | None = None
+    closed_quantity: float | None = None
+    banked_pnl: float | None = None  # result of the parts already closed
+    total_pnl: float | None = None  # banked plus the unrealised result of the open part
+    pnl_if_stopped: float | None = None  # banked plus the result of the open part if the stop fills
 
 
 class OpenTradeOut(BaseModel):
@@ -535,6 +549,13 @@ class OpenTradeOut(BaseModel):
     initial_stop_price: float | None = None  # the stop the trade was opened with (null on older rows): the distance from the entry to it is 1 R
     opened_at: datetime
     protected: bool | None = None
+    # Additive: set only when part of the trade has already closed at a take-profit level (null otherwise, and on an older API). `quantity` is unchanged: the original size for live and demo trades, the open part for paper trades.
+    # Money is before fees, the same convention as the rest of the page.
+    original_quantity: float | None = None  # the size the trade opened with (a paper trade's `quantity` already has the closed parts taken off)
+    remaining_quantity: float | None = None
+    closed_quantity: float | None = None
+    banked_pnl: float | None = None  # result of the parts already closed
+    pnl_if_stopped: float | None = None  # banked plus the result of the open part if the stop fills
 
 
 class PositionPricesOut(BaseModel):
