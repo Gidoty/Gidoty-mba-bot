@@ -847,7 +847,7 @@ def open_direct_second(monkeypatch):
 # --- 9. the plan columns and the migration ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
-def test_the_migration_adds_and_removes_the_four_columns(tmp_path, monkeypatch):
+def test_the_migration_adds_and_removes_the_four_columns(tmp_path, monkeypatch, keep_logging):
     from alembic import command
     from alembic.config import Config
     import sqlalchemy as sa
