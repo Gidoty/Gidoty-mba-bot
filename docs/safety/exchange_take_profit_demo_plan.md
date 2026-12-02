@@ -3,25 +3,28 @@
 Status: plan and owner-run tooling only. Nothing here was run by Claude. No trade was placed, no key was read, no bot logic changed.
 Tooling (owner-run, fake-exchange tests only): `ops/testnet/isolated_demo.py` (the isolated bot-level demo, tests in `tests/test_isolated_demo_helper.py`) and `ops/testnet/check_exchange_target_states.py` (the final-state check of section 9, tests in `tests/test_testnet_exchange_target_states_check.py`). Run the state check FIRST: if it fails, the bot-level demo would book the wrong reasons.
 
-## 0. Owner decision first: the recovery loop skips demo trades
+## 0. The recovery loop and demo trades (Card S)
 
-Read from code, then reproduced offline with a throwaway fake-exchange test (not committed):
+Found while planning this demo, read from code at ec6bc66 and then reproduced on the fake exchange:
 
-- `trader.reconcile_account` (trader.py:2503-2508) and `trader.check_targets_account` (trader.py:2544-2547) resolve credentials with `is_paper=False` and build the client with `sandbox=False`. They never look at the demo credential.
-- The main path (`process_account`, trader.py:162 and :177) does handle demo.
-- In an isolated database that holds only a demo credential, `scheduler.recover_once` therefore skips the demo trade without a log line. In the offline test, a demo trade whose target was deleted was not re-placed by the recovery loop. The start-up `recover_once(include_healthy=True)` has the same gap.
+- `trader.reconcile_account` and `trader.check_targets_account` resolved credentials with `is_paper=False` and built the client with `sandbox=False`, whatever the trade's environment. The main path (`process_account`, trader.py:162 and :177) decides per trade.
+- Account with ONLY a demo credential: the recovery loop skipped a demo trade (a deleted target was not re-placed).
+- Account with BOTH a live and a demo credential: the recovery loop built a LIVE client with the live key and ran the demo trade against the LIVE exchange. On the fake exchange this booked the demo trade `externally_closed` (the live exchange showed no position) while its demo position stayed open, and a bot order on the live book for the same symbol was cancelled by the leftover sweep.
 
-What this means for the demo:
+Card S (PR for `fix/recovery-paths-demo-environment`, base `feature/exchange-take-profit`) decides the environment per trade from `trades.is_demo` in both functions. Until Card S is merged AND deployed, the isolated demo in this plan must keep to a demo-only account (the helper's `guard` already requires exactly that: one customer, no live credential, no live flags), which is why the isolation rules in section 1 matter.
 
-| Item | Works in the demo today | Why |
+What can be measured, and when:
+
+| Item | Before Card S is merged and deployed | After |
 |---|---|---|
-| Entry, stop, target placement | yes | `lifecycle.open_live_trade` via the main path |
-| Target and stop validation, repair | yes, every main-loop round (30 s in the isolated setup, live default 300 s) | `process_account` calls the check |
-| Target or stop fill booked once | yes, main loop | same |
-| The 15 s recovery check and its request cost | NOT measurable | the recovery loop never reaches the demo trade |
-| Leftover sweep after a hand close | only through main-loop rounds | the 10 minute sweep is driven by the recovery loop |
+| Entry, stop, target placement | yes (main path, 30 s) | yes |
+| Target and stop validation and repair | yes, by the main loop each round (30 s in the isolated setup, live default 300 s) | yes, also by the 15 s recovery loop |
+| Target or stop fill booked once | yes, main loop | yes |
+| The 15 s recovery check and its request cost | NOT measurable (the recovery loop does not handle demo trades) | measurable: `meter-summary` and `weigh` then include the 15 s check |
+| Leftover sweep after a hand close | only through main-loop rounds | the 10 minute sweep in the recovery loop works |
+| Restart with an open target trade (startup recovery) | main loop only | start-up `recover_once(include_healthy=True)` handles the demo trade |
 
-Decision for you (Card S, not part of this card): make `reconcile_account` and `check_targets_account` demo-aware the same way the main path is (resolve the demo credential, `sandbox=True`, `is_demo` context). Without it the 15 s measurement in section 5 cannot be taken, and the live service would behave differently from the main path for any future demo account that owns a target. Recommended: yes, as its own small PR with its own tests, before the measurement is relied on. Until then this plan measures the main loop and says so in the results table.
+Run the demo's 15 s measurements (section 5 items 1 and 2 for the recovery loop) only on a build that contains Card S. A run on an older build still answers every other row; mark the 15 s rows "not measured (build without Card S)" in the results table.
 
 ## 1. Isolation from the live service
 
@@ -111,7 +114,7 @@ Run the bot with `run` and read its log (`demo.log`) plus `status` (trade rows a
 | 4.7 | New entry blocked in the same candle after a take-profit close, allowed in a later candle | After 4.3, run `force-entry` again inside the same 1h candle. Expect refusal and the log line `not entering <pair>: the last trade on this pair and strategy was closed by its take-profit and no new candle has opened (a fresh signal is required)`, no order sent. Run `force-entry` again after the next hour opens: allowed. Timing: enter near :50, expect the block until :00 of the next hour (the bucket is the strategy timeframe, default 1h). Note `force-entry` has no strategy id of its own, so confirm in the first run which strategy id the trade carries and that the gate used the same one. |
 | 4.8 | Placement failure path | Run `fill-slots --leave 1` while flat. It places non-bot conditional orders (prefix `chkfill`, minimum size, trigger 35 percent below price) until Binance refuses, then frees one slot. Then `force-entry`: the stop takes the free slot, the target is refused. Expect the log `exchange take-profit placement failed (<reason>), try 1 of 3`, tries 2 and 3 on later rounds, then `target_state=take_profit_unavailable`, `target_fails=3`, trade still open with its stop, nothing force-closed. The demo limit is unknown (27 conditional orders were accepted without refusal in the earlier run). If `fill-slots` reaches its cap of 150 without a refusal, this path cannot be provoked on demo, so record "not provokable". It cancels every filler it placed. `cleanup` also cancels `chkfill` orders. |
 | 4.9 | Setting switched off while a target trade is open | Open a trade with the target on. Stop the bot (Ctrl-C), set `EXCHANGE_TAKE_PROFIT=false` in `demo.env`, run `guard`, start `run`. Expect the target to still be validated every round (stored rows govern): delete the target with `break --role target` and see it repaired; the log shows `the resting target does not match the plan (...)`. Restore `EXCHANGE_TAKE_PROFIT=true` afterwards. Then open a new trade with the setting off and expect no target. |
-| 4.10 | Restart while a target trade is open | Ctrl-C the process, start `run` again. Expect the trade to be loaded as is, no second target, `target_seq` unchanged unless repaired, `status` shows one stop and one target. Delete the target after restart with `break --role target` and expect a repair (a new id with a higher sequence). Start-up recovery skips the demo trade (section 0), so repair comes from the main loop. |
+| 4.10 | Restart while a target trade is open | Ctrl-C the process, start `run` again. Expect the trade to be loaded as is, no second target, `target_seq` unchanged unless repaired, `status` shows one stop and one target. Delete the target after restart with `break --role target` and expect a repair (a new id with a higher sequence). On a build without Card S, start-up recovery skips the demo trade (section 0), so repair comes from the main loop; with Card S it comes from the start-up recovery too. |
 | 4.11 | Stop repaired too | `break --role stop`. Expect `the resting stop does not match the trade (...)` and a new stop. The position must not stay without a stop longer than one main-loop round plus the repair call. |
 
 Stop rule for every step: if the position has no stop on the exchange and the bot does not repair it within 3 main-loop rounds (90 s), stop the bot, run `cleanup`, and report the log. A missing stop is the one result that ends the demo.
@@ -123,7 +126,7 @@ Stop rule for every step: if the position has no stop on the exchange and the bo
 3. `break --role target|stop`: seconds from the cancel to a new resting order with a new client id. It cancels exactly one order and reads back every second until the replacement shows.
 4. Limits to read the result against: a Binance request weight cap of 2400 per minute is published for the main API (Binance documentation, not read in this session, verify before relying on it).
 
-Only the main loop is measured until Card S (section 0). A measurement of the 15 s check requires the recovery loop to reach demo trades.
+Until Card S is merged and deployed only the main loop is measured (section 0). The 15 s check can be measured only on a build that contains Card S, because only then does the recovery loop reach demo trades.
 
 ## 6. Run sheet
 
