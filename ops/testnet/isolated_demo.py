@@ -7,6 +7,7 @@ Run it yourself, on your own machine, with your own Binance Futures DEMO keys. C
     python ops/testnet/isolated_demo.py guard        --dir ~/mba-demo/state
     python ops/testnet/isolated_demo.py run          --dir ~/mba-demo/state 2>&1 | tee ~/mba-demo/state/demo.log
     python ops/testnet/isolated_demo.py force-entry  --dir ~/mba-demo/state [--side long] [--r-pct 0.2]
+    python ops/testnet/isolated_demo.py watch        --dir ~/mba-demo/state [--max-minutes 30] [--interval 30]   (prices and the open trade, read only)
     python ops/testnet/isolated_demo.py break        --dir ~/mba-demo/state --role target|stop
     python ops/testnet/isolated_demo.py status       --dir ~/mba-demo/state
     python ops/testnet/isolated_demo.py fill-slots   --dir ~/mba-demo/state --leave 1   (provokes the placement-failure path)
@@ -35,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import getpass
 import json
 import os
@@ -208,7 +210,21 @@ class Meter:
     def __init__(self, path: Path, clock=time.time):
         self.path, self.clock = path, clock
         self.minute: int | None = None
-        self.rows: list[tuple[str, bool, float, int | None]] = []
+        self.rows: list[tuple[str, bool, float, int | None, str | None]] = []  # (path, ok, ms, weight, failure "<ClassName>:<code>" or None)
+
+    CODE_RE = re.compile(r'"code"\s*:\s*(-?\d{1,6})')
+    CLASS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,60}$")
+
+    @classmethod
+    def failure_label(cls, exc: BaseException | None) -> str | None:
+        """For a failed request ONLY the exception class name and the Binance error code. ccxt carries the code in its text as JSON ({"code":-2011,"msg":"..."}): the integer is taken out with a regular expression and the text is thrown away
+        (it can hold the message, parameters or a query string). A class name that is not a plain identifier is recorded as 'Exception'. No text of the exception is ever kept."""
+        if exc is None:
+            return None
+        name = type(exc).__name__
+        name = name if cls.CLASS_RE.match(name) else "Exception"
+        m = cls.CODE_RE.search(str(exc))
+        return f"{name}:{int(m.group(1))}" if m else f"{name}:none"
 
     @staticmethod
     def weight_of(headers) -> int | None:
@@ -220,21 +236,23 @@ class Meter:
                     return None
         return None
 
-    def record(self, url: str, ok: bool, ms: float, headers) -> None:
+    def record(self, url: str, ok: bool, ms: float, headers, exc: BaseException | None = None) -> None:
         m = int(self.clock() // 60)
         if self.minute is not None and m != self.minute:
             self.flush()
         self.minute = m
-        self.rows.append((re.sub(r"^https?://[^/]+", "", str(url)).split("?")[0], ok, ms, self.weight_of(headers)))
+        self.rows.append((re.sub(r"^https?://[^/]+", "", str(url)).split("?")[0], ok, ms, self.weight_of(headers), None if ok else self.failure_label(exc) or "Exception:none"))
 
     def flush(self) -> None:
         if not self.rows or self.minute is None:
             return
         by_path: dict[str, dict] = {}
-        for p, ok, ms, w in self.rows:
-            d = by_path.setdefault(p, {"n": 0, "failed": 0, "ms": [], "weight_seen": []})
+        for p, ok, ms, w, why in self.rows:
+            d = by_path.setdefault(p, {"n": 0, "failed": 0, "ms": [], "weight_seen": [], "errors": {}})
             d["n"] += 1
             d["failed"] += 0 if ok else 1
+            if why is not None:
+                d["errors"][why] = d["errors"].get(why, 0) + 1
             d["ms"].append(ms)
             if w is not None:
                 d["weight_seen"].append(w)
@@ -242,8 +260,8 @@ class Meter:
             "minute_utc": datetime.fromtimestamp(self.minute * 60, timezone.utc).strftime("%Y-%m-%d %H:%M"),
             "requests": sum(d["n"] for d in by_path.values()),
             "failed": sum(d["failed"] for d in by_path.values()),
-            "max_used_weight_1m": max([w for _, _, _, w in self.rows if w is not None], default=None),
-            "by_path": {p: {"n": d["n"], "failed": d["failed"], "median_ms": round(sorted(d["ms"])[len(d["ms"]) // 2]), "max_ms": round(max(d["ms"]))} for p, d in by_path.items()},
+            "max_used_weight_1m": max([r[3] for r in self.rows if r[3] is not None], default=None),
+            "by_path": {p: {"n": d["n"], "failed": d["failed"], "median_ms": round(sorted(d["ms"])[len(d["ms"]) // 2]), "max_ms": round(max(d["ms"])), **({"errors": d["errors"]} if d["errors"] else {})} for p, d in by_path.items()},
         }
         with open(self.path, "a") as f:
             f.write(json.dumps(line) + "\n")
@@ -255,13 +273,16 @@ class Meter:
 
         async def counted(url, method="GET", headers=None, body=None):
             t0 = time.perf_counter()
-            ok = False
+            ok, failure = False, None
             try:
                 result = await orig(url, method, headers, body)
                 ok = True
                 return result
+            except BaseException as exc:
+                failure = exc  # only its class name and Binance code are kept (Meter.failure_label)
+                raise
             finally:
-                meter.record(url, ok, (time.perf_counter() - t0) * 1000, getattr(client, "last_response_headers", None))
+                meter.record(url, ok, (time.perf_counter() - t0) * 1000, getattr(client, "last_response_headers", None), failure)
 
         client.fetch = counted
         return client
@@ -495,14 +516,19 @@ def summarize_meter(path: Path) -> dict:
     by_path: dict[str, dict] = {}
     for r in rows:
         for p, d in r["by_path"].items():
-            t = by_path.setdefault(p, {"requests": 0, "failed": 0, "max_median_ms": 0})
+            t = by_path.setdefault(p, {"requests": 0, "failed": 0, "max_median_ms": 0, "errors": {}})
             t["requests"] += d["n"]
             t["failed"] += d["failed"]
+            for key, count in (d.get("errors") or {}).items():
+                t["errors"][key] = t["errors"].get(key, 0) + count
             t["max_median_ms"] = max(t["max_median_ms"], d["median_ms"])
     n = len(rows)
     for t in by_path.values():
         t["per_minute"] = round(t["requests"] / n, 2)
-    return {"minutes": n, "requests": sum(r["requests"] for r in rows), "failed": sum(r["failed"] for r in rows), "max_used_weight_1m": max([r["max_used_weight_1m"] for r in rows if r["max_used_weight_1m"] is not None], default=None), "by_path": by_path}
+        if not t["errors"]:
+            del t["errors"]
+    failures = sorted(({"path": p, "error": key, "count": c} for p, t in by_path.items() for key, c in t.get("errors", {}).items()), key=lambda f: (-f["count"], f["path"], f["error"]))
+    return {"minutes": n, "failures_by_path_and_code": failures, "requests": sum(r["requests"] for r in rows), "failed": sum(r["failed"] for r in rows), "max_used_weight_1m": max([r["max_used_weight_1m"] for r in rows if r["max_used_weight_1m"] is not None], default=None), "by_path": by_path}
 
 
 async def cleanup_exchange(client, symbol: str) -> dict:
@@ -726,7 +752,35 @@ def _with_account(args, fn):
     return asyncio.run(go())
 
 
+LOG_FILE = "demo.log"
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"  # the same format `run` logs with (mba_bot.main.configure_logging)
+
+
+@contextlib.contextmanager
+def demo_log_handler(folder: Path):
+    """`force-entry` is its own process, so the open path's INFO lines never reach the `run` process's demo.log. For the length of the `with` a file handler for the mba_bot loggers appends to the state folder's demo.log,
+    in `run`'s line format; it is removed (and closed) afterwards, and the logger's level is put back."""
+    import logging
+
+    handler = logging.FileHandler(folder / LOG_FILE, encoding="utf-8")
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    log = logging.getLogger("mba_bot")
+    old_level = log.level
+    log.addHandler(handler)
+    if log.getEffectiveLevel() > logging.INFO:
+        log.setLevel(logging.INFO)
+    try:
+        yield handler
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(old_level)
+        handler.close()
+
+
 def cmd_force_entry(args) -> int:
+    folder = Path(args.dir).expanduser().resolve()
+
     async def fn(session, account, client, settings):
         trade = await force_entry(session, account, client, settings, side=args.side, r_pct=args.r_pct)
         if trade is None:
@@ -734,6 +788,71 @@ def cmd_force_entry(args) -> int:
             return 1
         print(f"Entry through the bot's open path: trade {str(trade.id)[:8]} status {trade.status}, target {trade.target_price}, target state {trade.target_state}")
         return 0
+
+    require_isolation(folder)  # before anything is written to the folder
+    from mba_bot.log_safety import install_log_safety
+
+    with demo_log_handler(folder):
+        install_log_safety()  # every record is redacted at creation, as in `run`
+        return _with_account(args, fn)
+
+
+async def watch_loop(session, account, client, *, max_minutes: float, interval: float, sleep=asyncio.sleep, clock=time.monotonic, now=lambda: datetime.now(timezone.utc), out=print) -> int:
+    """One line per interval: UTC time, last price, mark price, mark minus last (price and percent of price) and, for an open trade, its id, side and how far the last price is from the stop and from the target in R units
+    (R = the distance from entry to the initial stop; positive = still short of that level). Public price reads and a read of the demo database only: no order of any kind. Ends when no trade is open (a final line says
+    how the watched trade ended) or after `max_minutes`."""
+    from mba_bot.db import list_open_trades
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from check_exchange_target_states import read_mark
+
+    from mba_bot import exchange
+
+    symbol = exchange.exchange_symbol(account.pair, "futures")
+    started = clock()
+    watched: str | None = None
+    while True:
+        session.rollback()  # end any read transaction so each poll sees what the bot wrote since the last one
+        stamp = now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            last = float((await client.fetch_ticker(symbol))["last"])
+        except Exception as exc:  # noqa: BLE001
+            last = None
+            last_text = f"unreadable ({type(exc).__name__})"
+        mark, mark_text = await read_mark(client, symbol)
+        if last is not None:
+            last_text = f"{last:.6g}"
+        gap = f"mark-last {mark - last:+.6g} ({(mark - last) / last * 100:+.4f}%)" if (mark is not None and last) else "mark-last n/a"
+        open_trades = list_open_trades(session, account.id)
+        line = f"{stamp} last {last_text} mark {mark_text if mark is None else f'{mark:.6g}'} {gap}"
+        if open_trades:
+            t = open_trades[0]
+            watched = str(t.id)[:8]
+            risk = abs(t.entry_price - (t.initial_stop_price or t.stop_loss_price))
+            if last is not None and risk > 0:
+                sign = 1 if t.side == "long" else -1
+                to_stop = sign * (last - t.stop_loss_price) / risk
+                to_target = sign * (t.target_price - last) / risk if t.target_price is not None else None
+                line += f" | trade {watched} {t.side} stop {to_stop:+.2f}R away" + (f" target {to_target:+.2f}R away" if to_target is not None else " no target")
+            else:
+                line += f" | trade {watched} {t.side}"
+            out(line)
+        else:
+            out(line + " | no trade is open")
+            if watched is not None:
+                row = next((r for r in trade_rows(session) if r["id"] == watched), None)
+                if row is not None:
+                    out(f"{stamp} trade {watched} closed: close_reason {row['close_reason']} exit {row['exit']} r_multiple {row['r_multiple']}")
+            return 0
+        if clock() - started >= max_minutes * 60:
+            out(f"{stamp} stopped after {max_minutes:g} minute(s); trade {watched} is still open")
+            return 0
+        await sleep(interval)
+
+
+def cmd_watch(args) -> int:
+    async def fn(session, account, client, settings):
+        return await watch_loop(session, account, client, max_minutes=args.max_minutes, interval=args.interval)
 
     return _with_account(args, fn)
 
@@ -835,11 +954,14 @@ def main(argv=None) -> int:
     p = sub.add_parser("force-entry", parents=[common])
     p.add_argument("--side", choices=("long", "short"), default="long")
     p.add_argument("--r-pct", type=float, default=0.2, help="stop distance in percent of price; 1R, and so the target distance")
+    p = sub.add_parser("watch", parents=[common])
+    p.add_argument("--max-minutes", type=float, default=30.0)
+    p.add_argument("--interval", type=float, default=30.0, help="seconds between lines")
     p = sub.add_parser("break", parents=[common])
     p.add_argument("--role", choices=("target", "stop"), required=True)
     args = ap.parse_args(argv)
     try:
-        return {"setup": cmd_setup, "guard": cmd_guard, "run": cmd_run, "force-entry": cmd_force_entry, "break": cmd_break, "status": cmd_status, "weigh": cmd_weigh, "fill-slots": cmd_fill_slots, "meter-summary": cmd_meter_summary, "cleanup": cmd_cleanup}[args.cmd](args)
+        return {"setup": cmd_setup, "guard": cmd_guard, "run": cmd_run, "force-entry": cmd_force_entry, "break": cmd_break, "status": cmd_status, "weigh": cmd_weigh, "fill-slots": cmd_fill_slots, "meter-summary": cmd_meter_summary, "watch": cmd_watch, "cleanup": cmd_cleanup}[args.cmd](args)
     except Refused as exc:
         print(exc)
         return 2

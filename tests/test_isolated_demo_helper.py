@@ -180,7 +180,7 @@ def test_the_meter_wraps_a_client_and_counts_without_changing_results(tmp_path):
     m = iso.Meter(tmp_path / "m.jsonl")
     c = m.wrap(C())
     assert asyncio.run(c.fetch("https://x.test/fapi/v1/a?sig=1")) == {"ok": "https://x.test/fapi/v1/a?sig=1"}
-    assert m.rows == [("/fapi/v1/a", True, m.rows[0][2], 3)]
+    assert m.rows == [("/fapi/v1/a", True, m.rows[0][2], 3, None)]
 
 
 # --- the exchange-side commands, against the fake ----------------------------------------------------------------------------------------------------------------------------------------------------
@@ -709,3 +709,226 @@ def test_guard_prints_where_the_bot_is_imported_from_and_refuses_another_install
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: SimpleNamespace(origin="/opt/mba-bot/src/mba_bot/__init__.py"))
     assert iso.cmd_guard(SimpleNamespace(dir=str(folder))) == 1
     assert "would be imported from /opt/mba-bot/src/mba_bot/__init__.py" in capsys.readouterr().out
+
+
+# --- B1: the meter records the class name and the Binance code of a failed request, nothing else -----------------------------------------------------------------------------------------------------
+
+
+class _Boom(Exception):
+    pass
+
+
+def _failing_client(exc):
+    class C:
+        last_response_headers = {}
+
+        async def fetch(self, url, method="GET", headers=None, body=None):
+            raise exc
+
+    return C()
+
+
+def test_a_failed_request_is_recorded_with_its_class_name_and_binance_code_only(tmp_path):
+    secret = "SUPERSECRETKEYVALUE0123456789"
+    text = 'binanceusdm {"code":-2011,"msg":"Unknown order sent for ' + secret + '"} GET https://demo-fapi.binance.com/fapi/v1/algoOrder?symbol=BNBUSDT&signature=deadbeefdeadbeefdeadbeef&apiKey=' + secret
+    m = iso.Meter(tmp_path / "m.jsonl", clock=lambda: 6000.0)
+    c = m.wrap(_failing_client(_Boom(text)))
+    with pytest.raises(_Boom):
+        asyncio.run(c.fetch("https://demo-fapi.binance.com/fapi/v1/algoOrder?symbol=BNBUSDT&signature=deadbeef"))
+    m.flush()
+    raw = (tmp_path / "m.jsonl").read_text()
+    for forbidden in (secret, "signature", "deadbeef", "symbol=", "apiKey", "Unknown order", "msg", "demo-fapi", "?"):
+        assert forbidden not in raw
+    (line,) = [json.loads(x) for x in raw.splitlines()]
+    assert line["failed"] == 1 and line["by_path"]["/fapi/v1/algoOrder"]["errors"] == {"_Boom:-2011": 1}
+
+
+def test_a_failure_without_a_code_keeps_only_the_class_name(tmp_path):
+    m = iso.Meter(tmp_path / "m.jsonl", clock=lambda: 6000.0)
+    c = m.wrap(_failing_client(_Boom("timed out talking to https://x.test/a?sig=SECRETSIG")))
+    with pytest.raises(_Boom):
+        asyncio.run(c.fetch("https://x.test/fapi/v1/a"))
+    m.flush()
+    raw = (tmp_path / "m.jsonl").read_text()
+    assert "SECRETSIG" not in raw and "timed out" not in raw
+    assert json.loads(raw)["by_path"]["/fapi/v1/a"]["errors"] == {"_Boom:none": 1}
+
+
+def test_a_class_name_that_is_not_an_identifier_is_not_recorded_as_it_is(tmp_path):
+    odd = type("not a plain name SECRETSIG", (Exception,), {})
+    m = iso.Meter(tmp_path / "m.jsonl", clock=lambda: 6000.0)
+    c = m.wrap(_failing_client(odd('{"code": -1021}')))
+    with pytest.raises(Exception):
+        asyncio.run(c.fetch("https://x.test/fapi/v1/a"))
+    m.flush()
+    raw = (tmp_path / "m.jsonl").read_text()
+    assert "SECRETSIG" not in raw and json.loads(raw)["by_path"]["/fapi/v1/a"]["errors"] == {"Exception:-1021": 1}
+
+
+def test_meter_summary_groups_failures_by_path_and_code(tmp_path, capsys):
+    from types import SimpleNamespace
+
+    t = {"now": 6000.0}
+    m = iso.Meter(tmp_path / iso.METER_FILE, clock=lambda: t["now"])
+    for code, n in ((-2011, 2), (-4130, 1)):
+        for _ in range(n):
+            m.record("https://x.test/fapi/v1/algoOrder?s=1", False, 10.0, {}, _Boom(f'{{"code":{code},"msg":"m"}}'))
+    t["now"] += 60
+    m.record("https://x.test/fapi/v1/algoOrder", False, 10.0, {}, _Boom('{"code":-2011,"msg":"m"}'))
+    m.record("https://x.test/fapi/v3/positionRisk", True, 10.0, {})
+    m.flush()
+    s = iso.summarize_meter(tmp_path / iso.METER_FILE)
+    assert s["failures_by_path_and_code"] == [
+        {"path": "/fapi/v1/algoOrder", "error": "_Boom:-2011", "count": 3},
+        {"path": "/fapi/v1/algoOrder", "error": "_Boom:-4130", "count": 1},
+    ]
+    assert "errors" not in s["by_path"]["/fapi/v3/positionRisk"]
+    assert iso.cmd_meter_summary(SimpleNamespace(dir=str(tmp_path))) == 0
+    assert "failures_by_path_and_code" in capsys.readouterr().out
+
+
+# --- B2: watch ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+def _watch_world(monkeypatch, *, open_trade: bool):
+    from helpers_live import install
+
+    settings = demo_settings()
+    client = futures_client(price=100.0)
+    install(monkeypatch, client)
+    state = {"mark": 100.05}
+
+    async def fetch_mark_price(symbol):
+        return {"markPrice": state["mark"]}
+
+    client.fetch_mark_price = fetch_mark_price
+    account_id = demo_account(settings)
+    if open_trade:
+        trade = run_force(client, settings, account_id, side="long", r_pct=0.5)
+        assert trade is not None
+    return settings, client, account_id, state
+
+
+def _watch(client, account_id, **kw):
+    lines: list[str] = []
+
+    async def go():
+        with session_scope(autoflush=False) as session:
+            return await iso.watch_loop(session, session.get(TradingAccount, account_id), client, out=lines.append, **kw)
+
+    rc = asyncio.run(go())
+    return rc, lines
+
+
+def test_watch_ends_at_once_when_no_trade_is_open(db, monkeypatch):
+    _, client, account_id, _ = _watch_world(monkeypatch, open_trade=False)
+    slept = []
+
+    async def sleep(s):
+        slept.append(s)
+
+    rc, lines = _watch(client, account_id, max_minutes=30, interval=30, sleep=sleep)
+    assert rc == 0 and slept == [] and len(lines) == 1 and "no trade is open" in lines[0] and "last 100" in lines[0] and "mark 100.05" in lines[0]
+
+
+def test_watch_prints_price_mark_gap_and_the_distance_to_stop_and_target_in_r(db, monkeypatch):
+    _, client, account_id, _ = _watch_world(monkeypatch, open_trade=True)
+    client.price = 100.1
+    ticks = {"n": 0}
+
+    async def sleep(s):
+        ticks["n"] += 1
+
+    t = {"now": 0.0}
+
+    def clock():
+        t["now"] += 31.0
+        return t["now"]
+
+    rc, lines = _watch(client, account_id, max_minutes=0.4, interval=30, sleep=sleep, clock=clock)
+    first = lines[0]
+    assert "last 100.1" in first and "mark 100.05" in first and "mark-last -0.05" in first and "%)" in first
+    assert " long stop +1.20R away target +0.80R away" in first and "| trade " in first
+
+
+def test_watch_ends_at_max_minutes_with_the_trade_still_open(db, monkeypatch):
+    _, client, account_id, _ = _watch_world(monkeypatch, open_trade=True)
+    t = {"now": 0.0}
+
+    async def sleep(s):
+        t["now"] += s
+
+    rc, lines = _watch(client, account_id, max_minutes=2, interval=30, sleep=sleep, clock=lambda: t["now"])
+    assert rc == 0 and len(lines) == 6  # five price lines, then the stop line
+    assert "stopped after 2 minute(s)" in lines[-1] and "still open" in lines[-1]
+    assert t["now"] == 120.0  # four sleeps of 30 s, then the limit
+
+
+def test_watch_prints_a_final_close_line_with_reason_exit_and_r(db, monkeypatch):
+    from mba_bot.models import Trade
+
+    _, client, account_id, _ = _watch_world(monkeypatch, open_trade=True)
+    calls = {"n": 0}
+
+    async def sleep(s):
+        calls["n"] += 1
+        with session_scope() as s2:
+            tr = s2.query(Trade).filter(Trade.account_id == account_id).one()
+            tr.status, tr.close_reason, tr.exit_price = "closed", "exchange_take_profit", tr.target_price
+
+    rc, lines = _watch(client, account_id, max_minutes=30, interval=30, sleep=sleep)
+    assert rc == 0 and calls["n"] == 1
+    assert "no trade is open" in lines[-2]
+    assert "closed: close_reason exchange_take_profit exit 100.5 r_multiple 1.0" in lines[-1]
+
+
+def test_watch_places_no_order_and_refuses_a_folder_that_is_not_isolated(db, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    _, client, account_id, _ = _watch_world(monkeypatch, open_trade=True)
+    before = [c for c in client.calls if c[0] in ("create_order", "cancel_order")]
+
+    async def sleep(s):
+        return None
+
+    ticks = iter(range(0, 1000, 5))
+    _watch(client, account_id, max_minutes=0.01, interval=1, sleep=sleep, clock=lambda: next(ticks))
+    assert [c for c in client.calls if c[0] in ("create_order", "cancel_order")] == before
+    bare = tmp_path / "not-isolated"
+    bare.mkdir()
+    with pytest.raises(iso.Refused):
+        iso.cmd_watch(SimpleNamespace(dir=str(bare), max_minutes=1, interval=1))
+
+
+# --- B3: force-entry writes the bot's own log lines to demo.log for the length of the call ---------------------------------------------------------------------------------------------------------
+
+
+def test_force_entry_attaches_a_demo_log_handler_for_the_call_and_removes_it_after(tmp_path, monkeypatch):
+    import logging
+    from types import SimpleNamespace
+
+    from mba_bot import log_safety
+
+    folder = tmp_path / "state"
+    folder.mkdir()
+    monkeypatch.setattr(iso, "require_isolation", lambda *a, **k: None)
+    log = logging.getLogger("mba_bot")
+    level_before, handlers_before = log.level, list(log.handlers)
+    seen = {}
+
+    def fake_with_account(args, fn):
+        files = [h for h in log.handlers if isinstance(h, logging.FileHandler)]
+        seen["attached"] = [h.baseFilename for h in files]
+        logging.getLogger("mba_bot.lifecycle").info("trade 12345678: protective stop placed at 99.5 (client id ...abcdef12)")
+        return 0
+
+    monkeypatch.setattr(iso, "_with_account", fake_with_account)
+    try:
+        rc = iso.cmd_force_entry(SimpleNamespace(dir=str(folder), side="long", r_pct=0.2))
+    finally:
+        log_safety.uninstall_log_safety()
+    assert rc == 0
+    assert seen["attached"] == [str((folder / iso.LOG_FILE).resolve())]  # attached DURING the call, to demo.log of the state folder
+    assert list(log.handlers) == handlers_before and log.level == level_before  # removed (and the level restored) AFTER
+    text = (folder / iso.LOG_FILE).read_text()
+    assert " INFO mba_bot.lifecycle: trade 12345678: protective stop placed at 99.5" in text  # run's line format
