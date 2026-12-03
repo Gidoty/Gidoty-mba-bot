@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session, object_session
 
-from . import exchange_target, take_profit_run, fee_tier, profit_lock, profit_protect, profit_trough, opportunity, account_loss, daily_limit as daily_limit_module, demo as demo_module, donchian_trail, live_multi, reporting, small_capital, donchian, exchange, foreign_orders, kill_switch, leverage as leverage_module, risk_limits as risk_limits_module, lifecycle, multi_trade, pair_catalog, rsi_mr, pnl_labels, protection_guard, strategy_guard_rules, strategy_guards, telemetry
+from . import exchange_target, recovery_cache, take_profit_run, fee_tier, profit_lock, profit_protect, profit_trough, opportunity, account_loss, daily_limit as daily_limit_module, demo as demo_module, donchian_trail, live_multi, reporting, small_capital, donchian, exchange, foreign_orders, kill_switch, leverage as leverage_module, risk_limits as risk_limits_module, lifecycle, multi_trade, pair_catalog, rsi_mr, pnl_labels, protection_guard, strategy_guard_rules, strategy_guards, telemetry
 from . import risk as risk_module
 from .billing.entitlement import is_entitled
 from .config import Settings, auto_pairs, manual_pairs
@@ -2574,24 +2574,117 @@ async def check_targets_account(session: Session, account: TradingAccount, setti
             await _check_targets_environment(session, account, settings, notifier, group_open, group_closed, is_demo=is_demo, now=now)
 
 
+class _RecoveryPass:
+    """What one environment's recovery pass has put on its (new) client: whether market data from recovery_cache was injected. Only the read-only healthy check may run on injected data."""
+
+    def __init__(self, client, account, is_demo: bool) -> None:
+        self.client = client
+        self.account = account
+        self.is_demo = is_demo
+        self.injected = False
+
+    def inject(self, symbol: str | None) -> None:
+        """Put cached markets (and this account's cached brackets for the symbol) on the client, when fresh entries exist. Brackets stay None (ccxt loads them) when there is no entry."""
+        if self.injected:
+            return
+        markets = recovery_cache.get_markets(self.account.market_type, self.is_demo)
+        if markets is None:
+            return
+        self.client.set_markets(markets)
+        self.injected = True
+
+    def use_brackets(self, symbol: str) -> bool:
+        """True when this symbol's brackets came from the cache. Only on an injected client; a freshly loaded client is left exactly as ccxt has it."""
+        if not self.injected:
+            return False
+        cached = recovery_cache.get_brackets(self.account.id, self.is_demo, symbol)
+        if cached is None:
+            self.client.options["leverageBrackets"] = None
+            return False
+        brackets = self.client.create_safe_dictionary()
+        brackets[symbol] = cached
+        self.client.options["leverageBrackets"] = brackets
+        return True
+
+    async def fresh(self) -> None:
+        """Back to a normal, freshly loaded client: no injected markets, no injected brackets. Called before anything that can place or cancel an order."""
+        if self.injected:
+            self.client.options["leverageBrackets"] = None
+            await self.client.load_markets(True)
+            self.injected = False
+
+    def remember(self, symbol: str, *, brackets_cached: bool) -> None:
+        """After a healthy pass: keep what THIS pass fetched (a reused entry keeps its original time, so the TTL always counts from the exchange read)."""
+        if not self.injected and self.client.markets:
+            recovery_cache.put_markets(self.account.market_type, self.is_demo, list(self.client.markets.values()))
+        if not brackets_cached:
+            brackets = (self.client.options.get("leverageBrackets") or {}).get(symbol)
+            if brackets is not None:
+                recovery_cache.put_brackets(self.account.id, self.is_demo, symbol, brackets)
+
+    def forget(self, symbol: str | None = None) -> None:
+        recovery_cache.drop(self.account.id, self.account.market_type, self.is_demo, symbol)
+
+
 async def _check_targets_environment(session, account, settings, notifier, open_trades: list[Trade], closed: list[Trade], *, is_demo: bool, now) -> None:
     client = _recovery_client(account, settings, open_trades + closed, is_demo=is_demo)
     if client is None:
         return
+    rp = _RecoveryPass(client, account, is_demo)
     try:
         for trade in open_trades:
             if trade.status == TRADE_OPEN and trade.protection_status == PROTECTION_PROTECTED:
                 venue = build_venue(client, market_type=account.market_type, pair=trade.pair or account.pair, spot_stop_limit_buffer_pct=settings.spot_stop_limit_buffer_pct)
                 ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=is_demo)
+                symbol = venue.symbol
+                brackets_cached = False
+                if account.market_type == "futures":  # the cache holds futures markets and brackets only (the request counts it removes are the futures client's)
+                    try:
+                        rp.inject(symbol)
+                        brackets_cached = rp.use_brackets(symbol)
+                    except Exception:  # noqa: BLE001 - cached data could not be put on the client: drop it, carry on with a normal fresh load
+                        rp.forget(symbol)
+                        rp.injected = False
+                        brackets_cached = False
+                used_cache = rp.injected
                 try:
-                    await venue.prepare(managing=True)
+                    try:
+                        await venue.prepare(managing=True)
+                    except (exchange.UnsupportedAccountMode, exchange.UnsupportedSymbol, ProtectionUnavailable):
+                        if not used_cache:
+                            raise
+                        # cached market data said no: read it again before concluding anything
+                        rp.forget(symbol)
+                        await rp.fresh()
+                        await venue.prepare(managing=True)
+                    except Exception:  # noqa: BLE001 - cached data in use: drop it and fall back to a fresh prepare
+                        if not used_cache:
+                            raise
+                        rp.forget(symbol)
+                        await rp.fresh()
+                        await venue.prepare(managing=True)
                 except (exchange.UnsupportedAccountMode, exchange.UnsupportedSymbol, ProtectionUnavailable):
                     await lifecycle.mark_attention(ctx, trade, lifecycle.ATTN_CANNOT_VERIFY)
                     continue
-                await exchange_target.light_check(ctx, trade)
+
+                async def _fresh_prepare(rp=rp, venue=venue, symbol=symbol) -> None:
+                    if rp.injected:  # the repair path may place or cancel: it starts from freshly loaded market data
+                        rp.forget(symbol)
+                        await rp.fresh()
+                        await venue.prepare(managing=True)
+
+                try:
+                    outcome = await exchange_target.light_check(ctx, trade, before_reconcile=_fresh_prepare)
+                except Exception:
+                    rp.forget(symbol)
+                    raise
+                if outcome == "ok" and account.market_type == "futures":
+                    rp.remember(symbol, brackets_cached=brackets_cached)
             else:
+                await rp.fresh()
                 await _manage_live_trade(session, account, client, trade, settings, notifier, now=now)
         for trade in closed:
+            await rp.fresh()  # the leftover sweep can cancel orders: always on freshly loaded market data
             venue = build_venue(client, market_type=account.market_type, pair=trade.pair or account.pair, spot_stop_limit_buffer_pct=settings.spot_stop_limit_buffer_pct)
             ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=is_demo)
             try:

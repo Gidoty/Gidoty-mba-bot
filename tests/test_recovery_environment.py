@@ -470,3 +470,20 @@ def test_a_demo_leftover_is_swept_even_while_a_live_trade_is_open_on_the_same_pa
     recover(settings)
     assert [o for o in world.demo.orders.values() if o["conditional"] and o["status"] == "open"] == []
     assert len(live_book(world)) == live_orders_before and writes(world.live) == []
+
+
+# --- A3: the re-placed protective stop is logged ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+def test_a_re_placed_stop_logs_one_info_line_without_secrets(monkeypatch, caplog):
+    world, settings, account_id = mixed_account(monkeypatch, demo_pair=LIVE_PAIR)
+    delete_resting(world.demo, target=False)
+    world.clear()
+    caplog.set_level(logging.INFO, logger="mba_bot.lifecycle")
+    recover(settings)
+    lines = [r for r in caplog.records if r.levelno == logging.INFO and "protective stop placed" in r.getMessage()]
+    assert len(lines) == 1
+    text = lines[0].getMessage()
+    (t,) = trades_of(account_id)
+    assert text.startswith(f"trade {t.id[:8]}: protective stop placed at ") and "(client id ..." in text
+    assert DEMO_KEY not in text and DEMO_SECRET not in text
