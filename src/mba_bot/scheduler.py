@@ -56,6 +56,12 @@ CYCLE_FAILED_MESSAGE = (
 
 OK, SKIPPED, FAILED = "ok", "skipped", "failed"
 
+# The main round waits this long for an account whose lock the recovery check holds, inside that account's own task (other accounts start at once), before it skips the account as it always did. A healthy
+# recovery pass is short, so the wait almost always ends in a normal round instead of a skipped one (a live round is 300 s apart: a skip costs about five minutes). It is capped at LOCK_WAIT_MAX_FRACTION of
+# the round watchdog (CYCLE_WATCHDOG_SECONDS, default 120) so a waiting task can never use up the time the watchdog gives its cycle.
+LOCK_WAIT_SECONDS = 20.0
+LOCK_WAIT_MAX_FRACTION = 0.25
+
 
 def _lock_for(account_id: str) -> asyncio.Lock:
     lock = _account_locks.get(account_id)
@@ -140,6 +146,32 @@ async def _run_one(account_id: str, settings: Settings, slots: asyncio.Semaphore
             return await _run_one_locked(account_id, settings)
 
 
+def lock_wait_seconds(settings: Settings) -> float:
+    return max(0.0, min(LOCK_WAIT_SECONDS, settings.cycle_watchdog_seconds * LOCK_WAIT_MAX_FRACTION))
+
+
+async def _run_one_after_wait(account_id: str, settings: Settings, slots: asyncio.Semaphore | None = None, gave_up: list | None = None) -> str:
+    """`_run_one` for an account whose lock is held right now: wait up to `lock_wait_seconds` for it (this task only), then run exactly as `_run_one` does (lock first, slot second). Still held after the wait:
+    skip with the same warning as before and record the account in `gave_up`, so the round line counts it as skipped exactly as before."""
+    lock = _lock_for(account_id)
+    waited_from = time.monotonic()
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=lock_wait_seconds(settings))
+    except asyncio.TimeoutError:
+        logger.warning("account %s: its previous cycle is still running, skipping this round", account_id)
+        if gave_up is not None:
+            gave_up.append(account_id)
+        return SKIPPED
+    try:
+        logger.info("account %s: waited %.1fs for the recovery check to release the account, then ran this round", account_id, time.monotonic() - waited_from)
+        if slots is None:
+            return await _run_one_locked(account_id, settings)
+        async with slots:
+            return await _run_one_locked(account_id, settings)
+    finally:
+        lock.release()
+
+
 async def _run_one_locked(account_id: str, settings: Settings) -> str:
     async def work(session, account, notifier):
         await process_account(session, account, settings, notifier)
@@ -202,9 +234,10 @@ async def run_once(settings: Settings) -> None:
     started = time.monotonic()
     slots = asyncio.Semaphore(max(1, settings.max_concurrent_cycles))
     tasks: dict[asyncio.Task, str] = {}
+    gave_up: list[str] = []  # accounts whose lock was still held after the wait
     for account_id in account_ids:
         if _lock_for(account_id).locked():
-            logger.warning("account %s: its previous cycle is still running, skipping this round", account_id)
+            tasks[asyncio.ensure_future(_run_one_after_wait(account_id, settings, slots, gave_up))] = account_id  # waits inside its own task; skipped (warning, counted) only if still held after the wait
             continue
         tasks[asyncio.ensure_future(_run_one(account_id, settings, slots))] = account_id
 
@@ -213,7 +246,7 @@ async def run_once(settings: Settings) -> None:
     logger.log(
         level,
         "scheduler round complete: %d active account(s), %d ok, %d failed, %d still running, %d skipped, %.1fs",
-        len(account_ids), counts[OK], counts[FAILED], counts["running"], len(account_ids) - len(tasks), time.monotonic() - started,
+        len(account_ids), counts[OK], counts[FAILED], counts["running"], len(account_ids) - len(tasks) + len(gave_up), time.monotonic() - started,
     )
 
 
