@@ -233,6 +233,19 @@ def ceil_to_step(value: float, step: float) -> float:
     return float((_d(value) / _d(step)).to_integral_value(rounding=ROUND_CEILING) * _d(step))
 
 
+def snap_to_step(value: float, step: float) -> float | None:
+    """The whole-tick price `value` stands for, when it is a whole number of ticks up to float noise; None when it lies genuinely between ticks. Float arithmetic leaves noise such as 506.71000000000004 for 506.71, and the exact-Decimal
+    ceil_to_step then reads it as a hair above the tick and moves it one tick too far. The test is on the quotient (the same idea as take_profit.floor_step's round(value / step, 9)), with a tolerance that grows with the size of the
+    quotient so a large price over a small tick is not missed; the snapped result is built with Decimal so it carries no new noise."""
+    if step <= 0:
+        return None
+    q = value / step
+    n = round(q)
+    if abs(q - n) <= max(1e-9, abs(q) * 1e-13):
+        return float(Decimal(n) * _d(step))
+    return None
+
+
 def _f(value: Any) -> float | None:
     try:
         if value is None or value == "":
@@ -1053,6 +1066,9 @@ class FuturesVenue(Venue):
     def round_target(self, price: float, *, side: str) -> float:
         """Tick-align the target so it is never reached EARLIER than the planned level: a long's (higher) target rounds up, a short's rounds down. The mirror of round_stop."""
         rules = self._require_ready()
+        snapped = snap_to_step(price, rules.tick)  # float noise must not move a target that is a whole number of ticks (one tick too far)
+        if snapped is not None:
+            return snapped
         if side == "long":
             return ceil_to_step(price, rules.tick)
         return floor_to_step(price, rules.tick)
