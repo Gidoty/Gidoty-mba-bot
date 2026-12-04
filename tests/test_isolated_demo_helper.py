@@ -932,3 +932,79 @@ def test_force_entry_attaches_a_demo_log_handler_for_the_call_and_removes_it_aft
     assert list(log.handlers) == handlers_before and log.level == level_before  # removed (and the level restored) AFTER
     text = (folder / iso.LOG_FILE).read_text()
     assert " INFO mba_bot.lifecycle: trade 12345678: protective stop placed at 99.5" in text  # run's line format
+
+
+# --- X2: watch output is flushed line by line ------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+def test_the_default_watch_output_flushes_every_line(monkeypatch):
+    flushes = []
+
+    class Rec:
+        def __init__(self):
+            self.text = ""
+
+        def write(self, s):
+            self.text += s
+
+        def flush(self):
+            flushes.append(self.text)
+
+    monkeypatch.setattr(sys, "stdout", Rec())
+    iso._emit("first line")
+    assert flushes and flushes[-1].startswith("first line")
+    import inspect
+
+    assert inspect.signature(iso.watch_loop).parameters["out"].default is iso._emit  # cmd_watch passes no `out`: this is what it uses
+
+
+def test_a_watch_line_is_readable_through_a_real_pipe_before_the_process_ends():
+    import select
+    import subprocess
+
+    code = "import sys, time; sys.path.insert(0, %r); import isolated_demo as iso; iso._emit('watch line'); time.sleep(8)" % str(ROOT / "ops" / "testnet")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONUNBUFFERED": ""})
+    try:
+        ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+        assert ready, "no line was readable while the process was still running (output stuck in the block buffer)"
+        assert proc.stdout.readline().strip() == "watch line" and proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+# --- X3: force-entry refuses a folder that is not isolated before it writes anything -----------------------------------------------------------------------------------------------------------------
+
+
+def test_force_entry_refuses_a_non_isolated_folder_and_creates_no_demo_log(tmp_path):
+    from types import SimpleNamespace
+
+    bare = tmp_path / "not-isolated"
+    bare.mkdir()
+    with pytest.raises(iso.Refused):
+        iso.cmd_force_entry(SimpleNamespace(dir=str(bare), side="long", r_pct=0.2))
+    assert not (bare / iso.LOG_FILE).exists() and list(bare.iterdir()) == []
+
+
+# --- X4: the status output rounds exit and r_multiple for display only ------------------------------------------------------------------------------------------------------------------------------
+
+
+def test_trade_rows_rounds_exit_and_r_for_display_without_changing_the_database(db, monkeypatch):
+    from helpers_live import install
+    from mba_bot.models import Trade
+
+    settings = demo_settings()
+    client = futures_client(price=100.0)
+    install(monkeypatch, client)
+    account_id = demo_account(settings)
+    trade = run_force(client, settings, account_id, side="long", r_pct=0.5)
+    noisy = 99.99999999999999
+    with session_scope() as s:
+        t = s.query(Trade).filter(Trade.account_id == account_id).one()
+        t.status, t.close_reason, t.exit_price, t.entry_price, t.initial_stop_price = "closed", "externally_closed", noisy, 100.0, 99.5
+    with session_scope() as s:
+        (row,) = iso.trade_rows(s)
+        assert row["exit"] == 100.0 and row["r_multiple"] == 0.0 and str(row["r_multiple"]) == "0.0"  # negative zero shown as 0.0
+        assert s.query(Trade).filter(Trade.account_id == account_id).one().exit_price == noisy  # the stored value is untouched
+    assert iso._display_number(None) is None and iso._display_number(-0.0) == 0.0 and str(iso._display_number(-1e-12)) == "0.0"
+    assert iso._display_number(7.999999999999999) == 8.0 and iso._display_number(1.23456789012) == 1.23456789

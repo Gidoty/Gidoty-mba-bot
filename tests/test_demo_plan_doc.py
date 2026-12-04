@@ -83,3 +83,13 @@ def test_the_run_sheet_uses_tmux_and_explains_the_main_loop_flag_and_the_normal_
 
 def test_the_watch_command_is_described():
     assert "### Watching the price (`watch`)" in PLAN and "--max-minutes 30 --interval 30" in PLAN and "places no order" in PLAN
+
+
+def test_row_4_5_says_binance_expires_closeposition_orders_so_a_hand_close_cannot_provoke_the_sweep():
+    row = {r[0]: r for r in rows(section("## 4. Checklist", "## 5. Measurements"), "4")}["4.5"]
+    text = row[3]
+    assert "about 20 seconds later" in text and "Binance expires closePosition conditional orders itself when the position goes to zero" in text
+    assert "cannot provoke the bot's leftover sweep" in text and "only when the sweep finds an order still resting" in text and "do NOT expect them" in text
+    assert "`close_reason=externally_closed`" in text and "average of the closing fills" in text and "exactly once" in text and "within the first minute after start-up" in text
+    assert "offline tests only" in text
+    assert not re.search(r"Log: `leftover_cancelled", text) and not re.search(r"\d{3,}\.\d+", text)  # no expectation of the log lines, no prices

@@ -556,6 +556,14 @@ async def cleanup_exchange(client, symbol: str) -> dict:
     return {"bot_orders_left": len(left_orders), "position_left": left_pos, "non_bot_orders_on_symbol": len(foreign)}
 
 
+def _display_number(value, places: int = 8):
+    """A number for display: rounded to `places` decimals (float noise such as 0.30000000000000004 or 7.999999999999999 goes away) and negative zero shown as 0.0. None stays None."""
+    if value is None:
+        return None
+    rounded = round(float(value), places)
+    return 0.0 if rounded == 0 else rounded
+
+
 def trade_rows(session) -> list[dict]:
     """The demo trades as percent and R only (no balances)."""
     from sqlalchemy import select
@@ -565,6 +573,7 @@ def trade_rows(session) -> list[dict]:
     out = []
     for t in session.scalars(select(Trade).order_by(Trade.opened_at)).all():
         r = None
+        shown_exit = _display_number(t.exit_price)  # display only: what is stored in the database is not changed
         if t.exit_price is not None and t.initial_stop_price and t.entry_price != t.initial_stop_price:
             risk = abs(t.entry_price - t.initial_stop_price)
             move = (t.exit_price - t.entry_price) if t.side == "long" else (t.entry_price - t.exit_price)
@@ -572,7 +581,7 @@ def trade_rows(session) -> list[dict]:
         out.append(
             {
                 "id": str(t.id)[:8], "side": t.side, "status": t.status, "close_reason": t.close_reason, "protection": t.protection_status, "entry": t.entry_price, "initial_stop": t.initial_stop_price, "stop_now": t.stop_loss_price,
-                "target": t.target_price, "target_seq": t.target_seq, "target_state": t.target_state, "target_fails": t.target_fails, "exit": t.exit_price, "r_multiple": r, "opened_at": str(t.opened_at), "closed_at": str(t.closed_at),
+                "target": t.target_price, "target_seq": t.target_seq, "target_state": t.target_state, "target_fails": t.target_fails, "exit": shown_exit, "r_multiple": _display_number(r), "opened_at": str(t.opened_at), "closed_at": str(t.closed_at),
             }
         )
     return out
@@ -797,7 +806,12 @@ def cmd_force_entry(args) -> int:
         return _with_account(args, fn)
 
 
-async def watch_loop(session, account, client, *, max_minutes: float, interval: float, sleep=asyncio.sleep, clock=time.monotonic, now=lambda: datetime.now(timezone.utc), out=print) -> int:
+def _emit(line: str) -> None:
+    """One output line, flushed at once. Piped to `tee` (the run sheet does this) Python block-buffers stdout, so without the flush `watch` would print nothing until it ended."""
+    print(line, flush=True)
+
+
+async def watch_loop(session, account, client, *, max_minutes: float, interval: float, sleep=asyncio.sleep, clock=time.monotonic, now=lambda: datetime.now(timezone.utc), out=_emit) -> int:
     """One line per interval: UTC time, last price, mark price, mark minus last (price and percent of price) and, for an open trade, its id, side and how far the last price is from the stop and from the target in R units
     (R = the distance from entry to the initial stop; positive = still short of that level). Public price reads and a read of the demo database only: no order of any kind. Ends when no trade is open (a final line says
     how the watched trade ended) or after `max_minutes`."""
