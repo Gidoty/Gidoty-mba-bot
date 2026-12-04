@@ -588,6 +588,8 @@ async def _place_and_verify(ctx: LiveContext, trade: Trade) -> str:
     if verified is None:
         raise RuntimeError("protective order could not be read back")
     if verified.is_resting:
+        # One INFO line each time a protective stop is placed and read back resting: the first placement, and a re-placement after reconcile found it missing (no key, secret or signature is ever in it).
+        _safe_log("info", "trade %s: protective stop placed at %s (client id ...%s)", str(_safe_get(trade, "id", "?"))[:8], verified.stop_price if verified.stop_price is not None else trade.stop_loss_price, cid[-8:])
         return _adopt_protection(ctx, trade, verified)
     if verified.state in ("filled", "triggered") or verified.filled > 0:
         return "executed"

@@ -29,6 +29,16 @@ def _clear_tiers_cache():
 
 
 @pytest.fixture(autouse=True)
+def _clear_recovery_cache():
+    """Market data and brackets carried between recovery passes (recovery_cache.py) live in process memory; no test may see another test's entries."""
+    from mba_bot import recovery_cache
+
+    recovery_cache.clear()
+    yield
+    recovery_cache.clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_bnb_price_network():
     """A commission paid in BNB is valued from a PUBLIC BNBUSDT candle (fee_value). No test may reach the network for it: by default the candle read fails (the commission stays unvalued, as before this feature);
     a test that wants a price replaces `fee_value._fetch_close`. The per-minute cache is emptied for every test. (No `monkeypatch` here: its teardown order must not change other autouse fixtures.)"""
