@@ -169,9 +169,8 @@ def target_mismatches(order: venue_mod.ConditionalOrder, trade: Trade, tick: flo
     if order.side is not None and order.side != closing_side(trade):
         bad.append("wrong_side")
     if order.close_position is False:
-        bad.append("not_close_position")
-    if order.reduce_only is True:
-        bad.append("reduce_only")
+        bad.append("not_close_position")  # a quantity-based order (closePosition false, with or without reduceOnly) is NOT the planned target
+    # reduceOnly says nothing about a closePosition order: Binance reports reduceOnly=true on closePosition orders the bot sent without it (seen on demo, finished orders). It is not compared.
     if order.trigger_price is not None and trade.target_price is not None and abs(order.trigger_price - trade.target_price) > tick * 1.0001:
         bad.append("wrong_trigger")
     if order.working_type is not None and order.working_type != WORKING_TYPE:
@@ -287,7 +286,7 @@ async def make_room_for_stop(ctx, trade: Trade, exc: BaseException) -> bool:
     return True
 
 
-async def light_check(ctx, trade: Trade) -> str:
+async def light_check(ctx, trade: Trade, before_reconcile=None) -> str:
     """The recovery loop's check of a HEALTHY open trade that owns a target: ONE open-orders call (conditional orders) and ONE position read. Everything in order (the position is held on the right side, the stop and the
     target rest and match, nothing else of the bot rests) costs nothing more. Anything else (a flat position, a missing or wrong order, a leftover, an unreadable answer) goes to the full path, `lifecycle.reconcile_trade`,
     which repairs by deterministic id, books a close, or sets the failure state. The position read is what lets a hand close be seen within one recovery round: the orders alone cannot show it."""
@@ -299,6 +298,8 @@ async def light_check(ctx, trade: Trade) -> str:
         position = await venue.signed_position()
     except Exception as exc:  # noqa: BLE001
         logger.warning("account %s: the light target check could not read the exchange (%s)", ctx.account.id, type(exc).__name__)
+        if before_reconcile is not None:
+            await before_reconcile()
         await lifecycle.reconcile_trade(ctx, trade)
         return "reconciled"
     tick = venue._require_ready().tick
@@ -321,6 +322,8 @@ async def light_check(ctx, trade: Trade) -> str:
         if trade.target_state == STATE_PLANNED or ((trade.target_fails or 0) and trade.target_state != STATE_UNAVAILABLE):
             lifecycle._set(ctx.session, trade, target_state=STATE_ACTIVE, target_fails=0)
         return "ok"
+    if before_reconcile is not None:  # the repair path can place or cancel orders: the caller makes sure it runs on freshly loaded market data (recovery_cache.py)
+        await before_reconcile()
     await lifecycle.reconcile_trade(ctx, trade)
     return "reconciled"
 

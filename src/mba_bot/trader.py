@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session, object_session
 
-from . import exchange_target, take_profit_run, fee_tier, profit_lock, profit_protect, profit_trough, opportunity, account_loss, daily_limit as daily_limit_module, demo as demo_module, donchian_trail, live_multi, reporting, small_capital, donchian, exchange, foreign_orders, kill_switch, leverage as leverage_module, risk_limits as risk_limits_module, lifecycle, multi_trade, pair_catalog, rsi_mr, pnl_labels, protection_guard, strategy_guard_rules, strategy_guards, telemetry
+from . import exchange_target, recovery_cache, take_profit_run, fee_tier, profit_lock, profit_protect, profit_trough, opportunity, account_loss, daily_limit as daily_limit_module, demo as demo_module, donchian_trail, live_multi, reporting, small_capital, donchian, exchange, foreign_orders, kill_switch, leverage as leverage_module, risk_limits as risk_limits_module, lifecycle, multi_trade, pair_catalog, rsi_mr, pnl_labels, protection_guard, strategy_guard_rules, strategy_guards, telemetry
 from . import risk as risk_module
 from .billing.entitlement import is_entitled
 from .config import Settings, auto_pairs, manual_pairs
@@ -2478,6 +2478,28 @@ async def _manage_live_trade(session, account, client, trade: Trade, settings, n
     return trade, ctx
 
 
+def _recovery_client(account: TradingAccount, settings: Settings, trades: list[Trade], *, is_demo: bool):
+    """The exchange client for ONE environment's trades in a recovery pass, or None (after ONE log line) when that environment's own credential is missing or cannot be decrypted.
+    A demo trade uses the demo credential and a sandbox client (proven by exchange.assert_routing to route to the demo system only); a live trade uses the live credential and a production client, exactly as before.
+    The other environment's credential is never tried. No key, secret or key material is ever logged."""
+    env = "demo" if is_demo else "live"
+    if not is_demo:
+        api_key, api_secret = _resolve_credentials(account, settings, is_paper=False)  # unchanged: a live decrypt failure still raises into the cycle's own guard, as it always did
+        if api_key is None:
+            logger.warning("account %s: live trade but no usable credentials, cannot reconcile", account.id)
+            return None
+        return exchange.build_exchange_client(exchange="binance", market_type=account.market_type, api_key=api_key, api_secret=api_secret, sandbox=False)
+    try:
+        api_key, api_secret = _resolve_credentials(account, settings, is_paper=False, is_demo=True)
+        reason = "no demo credential is on file" if api_key is None else None
+    except Exception:  # noqa: BLE001 - nothing about the key is logged, only that it could not be read
+        api_key, api_secret, reason = None, None, "the demo credential could not be decrypted"
+    if reason:
+        logger.warning("account %s: recovery skipped for %s trade(s) %s: %s (the live credential is never used for a demo trade)", account.id, env, ",".join(str(t.id)[:8] for t in trades), reason)
+        return None
+    return exchange.build_exchange_client(exchange="binance", market_type=account.market_type, api_key=api_key, api_secret=api_secret, sandbox=True)
+
+
 async def reconcile_account(
     session: Session,
     account: TradingAccount,
@@ -2493,29 +2515,35 @@ async def reconcile_account(
     process_account. With `current_price` (the fast stop-limit watch) the
     protection-health check also runs: if the price has gone through a
     resting stop-limit's executable limit, the lifecycle cancels it,
-    confirms, and market-closes the remainder."""
+    confirms, and market-closes the remainder.
+
+    The environment is decided PER TRADE (trades.is_demo): a demo trade is handled with the demo credential on a sandbox client, a live trade with the live credential on a production client, and a trade is
+    never handled with the other environment's client."""
     live_trades = [t for t in list_open_trades(session, account.id) if not t.is_paper]
     if current_price is not None and pair is not None:
         live_trades = [t for t in live_trades if (t.pair or account.pair) == pair]  # the fast watch's price belongs to one pair
     if not live_trades:
         return
     now = datetime.now(timezone.utc)
-    api_key, api_secret = _resolve_credentials(account, settings, is_paper=False)
-    if api_key is None:
-        logger.warning("account %s: live trade but no usable credentials, cannot reconcile", account.id)
+    for is_demo in (False, True):  # live first, as before; a demo group (if any) gets its own client
+        group = [t for t in live_trades if bool(t.is_demo) == is_demo]
+        if group:
+            await _reconcile_environment(session, account, settings, notifier, group, is_demo=is_demo, current_price=current_price, now=now)
+
+
+async def _reconcile_environment(session, account, settings, notifier, trades: list[Trade], *, is_demo: bool, current_price, now) -> None:
+    client = _recovery_client(account, settings, trades, is_demo=is_demo)
+    if client is None:
         return
-    client = exchange.build_exchange_client(
-        exchange="binance", market_type=account.market_type, api_key=api_key, api_secret=api_secret, sandbox=False
-    )
     try:
         # Risk-reducing management of an existing position: allowed even with a
         # withdrawal-capable key (it is flagged and the customer alerted once),
-        # because this path's venue cannot place an entry.
-        if await exchange.has_withdrawal_permission(client):
+        # because this path's venue cannot place an entry. (A demo key is not a real key: no withdrawal check, as in the main path.)
+        if not is_demo and await exchange.has_withdrawal_permission(client):
             await _flag_withdrawal_block(session, account, notifier, now=now)
         # Normally one trade. A live account is capped at one in code, but if more than one non-terminal live trade exists
         # (a manual database change, a lowered cap) every one of them is reconciled: none is skipped, none is orphaned.
-        for trade in live_trades:
+        for trade in trades:
             trade, ctx = await _manage_live_trade(session, account, client, trade, settings, notifier, now=now)
             if current_price is not None:
                 await lifecycle.monitor_trade(ctx, trade, crossover_exit=False, current_price=current_price)
@@ -2524,8 +2552,9 @@ async def reconcile_account(
 
 
 async def check_targets_account(session: Session, account: TradingAccount, settings: Settings, notifier: Notifier) -> None:
-    """The recovery loop's pass for an account whose healthy open trade owns an exchange-held target, or whose target trade closed in the last few minutes (exchange_target.py). A healthy trade costs ONE open-orders call and
-    ONE position read; a closed one costs ONE open-orders call; anything off goes to the full reconcile. Never places an entry; takes no trade the account does not already have."""
+    """The recovery loop's pass for an account whose healthy open trade owns an exchange-held target, or whose target trade closed in the last few minutes (exchange_target.py). A healthy trade costs ONE open-orders
+    ONE position read; a closed one costs ONE open-orders call; anything off goes to the full reconcile. Never places an entry; takes no trade the account does not already have.
+    Each trade is handled in ITS OWN environment (trades.is_demo): a demo trade only ever meets the demo credential and a sandbox client, a live trade the live ones."""
     from datetime import timedelta
 
     now = datetime.now(timezone.utc)
@@ -2536,31 +2565,128 @@ async def check_targets_account(session: Session, account: TradingAccount, setti
             select(Trade).where(Trade.account_id == account.id, Trade.status == TRADE_CLOSED, Trade.is_paper.is_(False), Trade.target_price.is_not(None), Trade.closed_at >= since)
         ).all()
     )
-    # A pair is swept only when NO open live trade of the account is on it, whether that trade owns a target or not: a new trade on the same pair (no plan, setting off) must never meet the sweep.
-    open_pairs = {(t.pair or account.pair) for t in list_open_trades(session, account.id) if not t.is_paper}
-    closed = [t for t in closed if (t.pair or account.pair) not in open_pairs]
-    if not open_trades and not closed:
+    for is_demo in (False, True):  # live first, as before; a demo group (if any) gets its own client
+        group_open = [t for t in open_trades if bool(t.is_demo) == is_demo]
+        # A pair is swept only when NO open trade of this account and environment is on it, whether that trade owns a target or not: a new trade on the same pair (no plan, setting off) must never meet the sweep.
+        open_pairs = {(t.pair or account.pair) for t in list_open_trades(session, account.id) if not t.is_paper and bool(t.is_demo) == is_demo}
+        group_closed = [t for t in closed if bool(t.is_demo) == is_demo and (t.pair or account.pair) not in open_pairs]
+        if group_open or group_closed:
+            await _check_targets_environment(session, account, settings, notifier, group_open, group_closed, is_demo=is_demo, now=now)
+
+
+class _RecoveryPass:
+    """What one environment's recovery pass has put on its (new) client: whether market data from recovery_cache was injected. Only the read-only healthy check may run on injected data."""
+
+    def __init__(self, client, account, is_demo: bool) -> None:
+        self.client = client
+        self.account = account
+        self.is_demo = is_demo
+        self.injected = False
+
+    def inject(self, symbol: str | None) -> None:
+        """Put cached markets (and this account's cached brackets for the symbol) on the client, when fresh entries exist. Brackets stay None (ccxt loads them) when there is no entry."""
+        if self.injected:
+            return
+        markets = recovery_cache.get_markets(self.account.market_type, self.is_demo)
+        if markets is None:
+            return
+        self.client.set_markets(markets)
+        self.injected = True
+
+    def use_brackets(self, symbol: str) -> bool:
+        """True when this symbol's brackets came from the cache. Only on an injected client; a freshly loaded client is left exactly as ccxt has it."""
+        if not self.injected:
+            return False
+        cached = recovery_cache.get_brackets(self.account.id, self.is_demo, symbol)
+        if cached is None:
+            self.client.options["leverageBrackets"] = None
+            return False
+        brackets = self.client.create_safe_dictionary()
+        brackets[symbol] = cached
+        self.client.options["leverageBrackets"] = brackets
+        return True
+
+    async def fresh(self) -> None:
+        """Back to a normal, freshly loaded client: no injected markets, no injected brackets. Called before anything that can place or cancel an order."""
+        if self.injected:
+            self.client.options["leverageBrackets"] = None
+            await self.client.load_markets(True)
+            self.injected = False
+
+    def remember(self, symbol: str, *, brackets_cached: bool) -> None:
+        """After a healthy pass: keep what THIS pass fetched (a reused entry keeps its original time, so the TTL always counts from the exchange read)."""
+        if not self.injected and self.client.markets:
+            recovery_cache.put_markets(self.account.market_type, self.is_demo, list(self.client.markets.values()))
+        if not brackets_cached:
+            brackets = (self.client.options.get("leverageBrackets") or {}).get(symbol)
+            if brackets is not None:
+                recovery_cache.put_brackets(self.account.id, self.is_demo, symbol, brackets)
+
+    def forget(self, symbol: str | None = None) -> None:
+        recovery_cache.drop(self.account.id, self.account.market_type, self.is_demo, symbol)
+
+
+async def _check_targets_environment(session, account, settings, notifier, open_trades: list[Trade], closed: list[Trade], *, is_demo: bool, now) -> None:
+    client = _recovery_client(account, settings, open_trades + closed, is_demo=is_demo)
+    if client is None:
         return
-    api_key, api_secret = _resolve_credentials(account, settings, is_paper=False)
-    if api_key is None:
-        return
-    client = exchange.build_exchange_client(exchange="binance", market_type=account.market_type, api_key=api_key, api_secret=api_secret, sandbox=False)
+    rp = _RecoveryPass(client, account, is_demo)
     try:
         for trade in open_trades:
             if trade.status == TRADE_OPEN and trade.protection_status == PROTECTION_PROTECTED:
                 venue = build_venue(client, market_type=account.market_type, pair=trade.pair or account.pair, spot_stop_limit_buffer_pct=settings.spot_stop_limit_buffer_pct)
-                ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=bool(trade.is_demo))
+                ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=is_demo)
+                symbol = venue.symbol
+                brackets_cached = False
+                if account.market_type == "futures":  # the cache holds futures markets and brackets only (the request counts it removes are the futures client's)
+                    try:
+                        rp.inject(symbol)
+                        brackets_cached = rp.use_brackets(symbol)
+                    except Exception:  # noqa: BLE001 - cached data could not be put on the client: drop it, carry on with a normal fresh load
+                        rp.forget(symbol)
+                        rp.injected = False
+                        brackets_cached = False
+                used_cache = rp.injected
                 try:
-                    await venue.prepare(managing=True)
+                    try:
+                        await venue.prepare(managing=True)
+                    except (exchange.UnsupportedAccountMode, exchange.UnsupportedSymbol, ProtectionUnavailable):
+                        if not used_cache:
+                            raise
+                        # cached market data said no: read it again before concluding anything
+                        rp.forget(symbol)
+                        await rp.fresh()
+                        await venue.prepare(managing=True)
+                    except Exception:  # noqa: BLE001 - cached data in use: drop it and fall back to a fresh prepare
+                        if not used_cache:
+                            raise
+                        rp.forget(symbol)
+                        await rp.fresh()
+                        await venue.prepare(managing=True)
                 except (exchange.UnsupportedAccountMode, exchange.UnsupportedSymbol, ProtectionUnavailable):
                     await lifecycle.mark_attention(ctx, trade, lifecycle.ATTN_CANNOT_VERIFY)
                     continue
-                await exchange_target.light_check(ctx, trade)
+
+                async def _fresh_prepare(rp=rp, venue=venue, symbol=symbol) -> None:
+                    if rp.injected:  # the repair path may place or cancel: it starts from freshly loaded market data
+                        rp.forget(symbol)
+                        await rp.fresh()
+                        await venue.prepare(managing=True)
+
+                try:
+                    outcome = await exchange_target.light_check(ctx, trade, before_reconcile=_fresh_prepare)
+                except Exception:
+                    rp.forget(symbol)
+                    raise
+                if outcome == "ok" and account.market_type == "futures":
+                    rp.remember(symbol, brackets_cached=brackets_cached)
             else:
+                await rp.fresh()
                 await _manage_live_trade(session, account, client, trade, settings, notifier, now=now)
         for trade in closed:
+            await rp.fresh()  # the leftover sweep can cancel orders: always on freshly loaded market data
             venue = build_venue(client, market_type=account.market_type, pair=trade.pair or account.pair, spot_stop_limit_buffer_pct=settings.spot_stop_limit_buffer_pct)
-            ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=bool(trade.is_demo))
+            ctx = lifecycle.LiveContext(session=session, account=account, venue=venue, settings=settings, notifier=notifier, now=now, is_demo=is_demo)
             try:
                 await venue.prepare(managing=True)
             except (exchange.UnsupportedAccountMode, exchange.UnsupportedSymbol, ProtectionUnavailable):
