@@ -32,7 +32,7 @@ FLAT_OHLCV = [[i, 100.0, 100.5, 99.5, 100.0, 1.0] for i in range(200)]
 def _role(client_id: str | None) -> str | None:
     if not client_id or not client_id.startswith("mba") or len(client_id) < 28:
         return None
-    return {"e": "entry", "s": "stop", "x": "exit", "t": "tp"}.get(client_id[27])
+    return {"e": "entry", "s": "stop", "x": "exit", "t": "tp", "g": "target"}.get(client_id[27])
 
 
 class FakeBinance:
@@ -67,6 +67,10 @@ class FakeBinance:
         reject_second_close_stop: bool = False,
         second_stop_error: str = "exchange_error",
         reject_reduce_only_stop: bool = False,
+        max_conditional_orders: int | None = None,
+        allow_immediate_target: bool = False,
+        leftover_survives_flat: bool = False,
+        reports_reduce_only_on_close_position: bool = False,
         margin_mode: str | None = "isolated",
         maintenance_tiers=None,
         other_positions=None,
@@ -101,6 +105,12 @@ class FakeBinance:
         # the id plus Binance's JSON answer (verified against the ccxt source, see docs/safety/live_donchian.md). "invalid_order" is the class the old fake used, which the old fallback condition happened to catch.
         self.second_stop_error = second_stop_error
         self.reject_reduce_only_stop = reject_reduce_only_stop  # a reduceOnly conditional is refused too (the "every placement fails" case)
+        self.max_conditional_orders = max_conditional_orders  # a new conditional order beyond this many open ones is refused with code -4045 (None = no limit)
+        self.allow_immediate_target = allow_immediate_target  # a take-profit whose trigger is at or beyond the price is ACCEPTED and rests (a model of an exchange that does not refuse it)
+        # Binance's own answers for FINISHED closePosition orders carry reduceOnly=true although the bot sent none (seen on demo, 5b0c011 states check). True: the fake reports it on every closePosition conditional order, resting ones too
+        # (unproven for resting orders; the owner-run states check prints it). False (default): reduceOnly is reported only when the bot sent it, as every older test assumes.
+        self.reports_reduce_only_on_close_position = reports_reduce_only_on_close_position
+        self.leftover_survives_flat = leftover_survives_flat  # a closePosition order that rests when the position is flat stays on the book (and then closes WHATEVER position exists when its trigger is crossed) instead of being cancelled
         self._tiers_raise = False
         self.margin_mode = margin_mode  # what symbolConfig reports ("isolated" | "cross"); None = not reported
         # Binance leverageBracket-shaped brackets (notionalFloor/Cap, maintMarginRatio, cum). Default: a single wide,
@@ -340,6 +350,15 @@ class FakeBinance:
             "fees": list(o.get("fees", [])),
             "symbol": self.symbol,
             "side": o["side"],
+            **(
+                {
+                    "triggerPrice": o.get("trigger"),
+                    "type": o.get("order_type", "").lower() or None,
+                    "info": {"orderType": o.get("order_type"), "closePosition": o.get("close_position"), "reduceOnly": (True if (self.reports_reduce_only_on_close_position and o.get("close_position")) else o.get("reduce_only")), "workingType": o.get("working_type")},
+                }
+                if o["conditional"] and self.market_type == "futures" and o.get("order_type")
+                else {}
+            ),
         }
 
     def _add_fill(self, side: str, amount: float, price: float, order_id: str | None = None, fee: dict | None = None):
@@ -370,10 +389,10 @@ class FakeBinance:
         if hook is not None:
             hook(self)
 
-        conditional = any(k in params for k in ("stopLossPrice", "triggerPrice", "stopPrice"))
+        conditional = any(k in params for k in ("stopLossPrice", "takeProfitPrice", "triggerPrice", "stopPrice"))
         if client_id in self.orders:
             raise ccxt.InvalidOrder("duplicate client order id")
-        trigger = params.get("stopLossPrice") or params.get("triggerPrice") or params.get("stopPrice")
+        trigger = params.get("stopLossPrice") or params.get("takeProfitPrice") or params.get("triggerPrice") or params.get("stopPrice")
 
         if conditional:
             order = self._create_conditional(type, side, amount, price, params, client_id, trigger)
@@ -466,12 +485,20 @@ class FakeBinance:
 
     def _create_conditional(self, type, side, amount, price, params, client_id, trigger):
         trigger = float(trigger)
-        wanted = "STOP_MARKET" if self.market_type == "futures" else ("STOP_LOSS" if type == "market" else "STOP_LOSS_LIMIT")
+        is_target = self.market_type == "futures" and "takeProfitPrice" in params
+        wanted = "TAKE_PROFIT_MARKET" if is_target else ("STOP_MARKET" if self.market_type == "futures" else ("STOP_LOSS" if type == "market" else "STOP_LOSS_LIMIT"))
         if wanted not in self.order_types:
             raise ccxt.InvalidOrder(f"{wanted} is not a valid order type for this symbol")
-        if side == "sell" and trigger >= self.price:
+        if self.max_conditional_orders is not None and self.market_type == "futures":
+            if sum(1 for o in self.orders.values() if o["status"] == "open" and o["conditional"]) >= self.max_conditional_orders:
+                raise ccxt.ExchangeError('binanceusdm {"code":-4045,"msg":"Reach max stop order limit."}')
+        if is_target:
+            # a take-profit trigger must lie on the PROFIT side of the market (sell: above, buy: below); on or beyond the price it would trigger at once. What Binance does AT the price is unproven (the demo decides): the fake refuses it.
+            if not self.allow_immediate_target and ((side == "sell" and trigger <= self.price) or (side == "buy" and trigger >= self.price)):
+                raise ccxt.InvalidOrder('binanceusdm {"code":-2021,"msg":"Order would immediately trigger."}')
+        elif side == "sell" and trigger >= self.price:
             raise ccxt.InvalidOrder("Order would immediately trigger")
-        if side == "buy" and trigger <= self.price:
+        elif side == "buy" and trigger <= self.price:
             raise ccxt.InvalidOrder("Order would immediately trigger")
         if self.market_type == "spot":
             qty = float(amount)
@@ -499,7 +526,8 @@ class FakeBinance:
             self.violations.append(f"conditional {client_id} is neither closePosition nor reduceOnly")
         return self._new(
             client_id=client_id, side=side, amount=float(amount) if amount is not None else 0.0, trigger=trigger,
-            conditional=True, close_position=close_position, reduce_only=reduce_only, kind=wanted,
+            conditional=True, close_position=close_position, reduce_only=reduce_only, kind=wanted, order_type=wanted,
+            working_type=params.get("workingType"), is_target=is_target,
         )
 
     def _lookup(self, client_id: str, trigger_flag: bool) -> dict:
@@ -560,7 +588,10 @@ class FakeBinance:
         for order in list(self.orders.values()):
             if order["status"] != "open" or not order["conditional"]:
                 continue
-            crossed = price <= order["trigger"] if order["side"] == "sell" else price >= order["trigger"]
+            if order.get("is_target"):
+                crossed = price >= order["trigger"] if order["side"] == "sell" else price <= order["trigger"]  # a take-profit crosses on the profit side
+            else:
+                crossed = price <= order["trigger"] if order["side"] == "sell" else price >= order["trigger"]
             if not crossed:
                 continue
             if self.market_type == "futures":
@@ -571,11 +602,13 @@ class FakeBinance:
     def _fire_futures_stop(self, order):
         pos = self.position
         if pos == 0:
-            order["status"] = "canceled"  # nothing to close
+            if not self.leftover_survives_flat:
+                order["status"] = "canceled"  # nothing to close
             return
         qty = abs(pos) if order["close_position"] else min(order["amount"], abs(pos))
         self.position = pos - (qty if pos > 0 else -qty)
-        self._add_fill(order["side"], qty, self.price, order["id"], {"currency": self.quote, "cost": 0.0})
+        fee = qty * self.price * self.fee_rate if order.get("is_target") else 0.0  # a take-profit fills as a taker with a real commission on the account's own fill record
+        self._add_fill(order["side"], qty, self.price, order["id"], {"currency": self.quote, "cost": fee})
         order["status"] = "closed"  # ccxt: TRIGGERED/FINISHED -> "closed"
 
     def _fire_spot_stop(self, order, price):

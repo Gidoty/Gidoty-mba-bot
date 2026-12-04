@@ -209,7 +209,10 @@ def _observe(trade: Trade, cfg: tp.Config, *, kind: str, price: float, now: date
 
 
 async def manage_live(ctx: "lifecycle.LiveContext", trade: Trade, *, price: float, atr: float | None, now_ms: int, cost_buffer: Callable[[], Awaitable[float]]) -> None:
-    """One round for one LIVE or DEMO trade. Safe to call every round on every such trade: with the mode off, or the trade not open and protected, it returns at once. Never raises."""
+    """One round for one LIVE or DEMO trade. Safe to call every round on every such trade: with the mode off, or the trade not open and protected, it returns at once. Never raises.
+    A trade that owns an exchange-held target (exchange_target.py) is not managed here: that target closes the whole position and a polled level would race it."""
+    if getattr(trade, "target_price", None) is not None:
+        return
     try:
         await _manage_live(ctx, trade, price=price, atr=atr, now_ms=now_ms, cost_buffer=cost_buffer)
     except Exception as exc:  # noqa: BLE001 - the layer must never stop trade management

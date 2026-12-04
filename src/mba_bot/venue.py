@@ -51,7 +51,9 @@ KIND_FUTURES_CLOSE = "stop_market_close"
 KIND_FUTURES_REDUCE = "stop_market_reduce"
 KIND_SPOT_MARKET = "stop_loss"
 KIND_SPOT_LIMIT = "stop_loss_limit"
-CONDITIONAL_KINDS = (KIND_FUTURES_CLOSE, KIND_FUTURES_REDUCE)
+# The exchange-held 1R take-profit (docs/safety/exchange_take_profit.md): a conditional TAKE_PROFIT_MARKET with closePosition. Never recorded in Trade.protective_kind (that column is the stop's).
+KIND_FUTURES_TARGET = "take_profit_market_close"
+CONDITIONAL_KINDS = (KIND_FUTURES_CLOSE, KIND_FUTURES_REDUCE, KIND_FUTURES_TARGET)
 
 # PRE-TRADE FILTERING ONLY. Headroom applied when deciding whether a planned
 # Spot entry is big enough that what is left after commission could still be
@@ -190,6 +192,19 @@ class ProtectionOrder:
 
 
 @dataclass(frozen=True)
+class ConditionalOrder:
+    """One open conditional order of the bot, as the exchange lists it. A field the exchange did not return is None (never guessed): the invariant check compares only the fields it has."""
+
+    client_id: str
+    order_type: str | None  # upper case, e.g. STOP_MARKET, TAKE_PROFIT_MARKET
+    side: str | None  # sell | buy
+    trigger_price: float | None
+    close_position: bool | None
+    reduce_only: bool | None
+    working_type: str | None  # MARK_PRICE | CONTRACT_PRICE
+
+
+@dataclass(frozen=True)
 class MarketRules:
     step: float
     min_qty: float
@@ -216,6 +231,19 @@ def ceil_to_step(value: float, step: float) -> float:
     if step <= 0:
         return value
     return float((_d(value) / _d(step)).to_integral_value(rounding=ROUND_CEILING) * _d(step))
+
+
+def snap_to_step(value: float, step: float) -> float | None:
+    """The whole-tick price `value` stands for, when it is a whole number of ticks up to float noise; None when it lies genuinely between ticks. Float arithmetic leaves noise such as 506.71000000000004 for 506.71, and the exact-Decimal
+    ceil_to_step then reads it as a hair above the tick and moves it one tick too far. The test is on the quotient (the same idea as take_profit.floor_step's round(value / step, 9)), with a tolerance that grows with the size of the
+    quotient so a large price over a small tick is not missed; the snapped result is built with Decimal so it carries no new noise."""
+    if step <= 0:
+        return None
+    q = value / step
+    n = round(q)
+    if abs(q - n) <= max(1e-9, abs(q) * 1e-13):
+        return float(Decimal(n) * _d(step))
+    return None
 
 
 def _f(value: Any) -> float | None:
@@ -623,6 +651,20 @@ class Venue:
         logger.warning("protective order still reads as resting after cancel (kind=%s state=%s) after %d reads", final.kind, final.state, CANCEL_READS)
         raise ProtectionStillOpen("protective order still resting after cancel")
 
+    # -- exchange-held take-profit (Futures only) -------------------------------
+
+    def round_target(self, price: float, *, side: str) -> float:
+        raise NotImplementedError
+
+    async def place_take_profit(self, *, side: str, trigger_price: float, client_id: str, working_type: str) -> ProtectionOrder:
+        raise NotImplementedError
+
+    async def list_open_conditional_bot_orders(self) -> list["ConditionalOrder"]:
+        raise NotImplementedError
+
+    async def last_price(self) -> float:
+        raise NotImplementedError
+
     # -- exits / exchange truth ------------------------------------------------
 
     async def place_exit(self, side: str, quantity: float, client_id: str) -> OrderInfo:
@@ -1018,6 +1060,60 @@ class FuturesVenue(Venue):
             if isinstance(entry, dict) and entry.get("clientOrderId") == client_id:
                 return self._protection_from(entry, client_id=client_id, kind=kind)
         return None
+
+    # -- exchange-held take-profit --------------------------------------------
+
+    def round_target(self, price: float, *, side: str) -> float:
+        """Tick-align the target so it is never reached EARLIER than the planned level: a long's (higher) target rounds up, a short's rounds down. The mirror of round_stop."""
+        rules = self._require_ready()
+        snapped = snap_to_step(price, rules.tick)  # float noise must not move a target that is a whole number of ticks (one tick too far)
+        if snapped is not None:
+            return snapped
+        if side == "long":
+            return ceil_to_step(price, rules.tick)
+        return floor_to_step(price, rules.tick)
+
+    async def place_take_profit(self, *, side, trigger_price, client_id, working_type):
+        """A conditional TAKE_PROFIT_MARKET with closePosition (no quantity, no reduceOnly), through the same ccxt route as the stop (`takeProfitPrice` becomes POST /fapi/v1/algoOrder, asserted exactly in
+        tests/test_exchange_take_profit.py). There is NO reduceOnly fallback: a quantity would bring back the lot-step problem and a reduce-only conditional order that outlives its position is the hazard this design avoids."""
+        params = {"takeProfitPrice": trigger_price, "workingType": working_type, "clientOrderId": client_id, "closePosition": True}
+        try:
+            raw = await self.client.create_order(self.symbol, "market", self._stop_side(side), None, None, params)
+        except Exception as exc:
+            exc.protection_diag = describe_failure(exc, "take_profit closePosition")  # type: ignore[attr-defined]
+            raise
+        return self._protection_from(raw, client_id=client_id, kind=KIND_FUTURES_TARGET, stop_price=trigger_price)
+
+    async def last_price(self) -> float:
+        ticker = await self.client.fetch_ticker(self.symbol)
+        value = _f(ticker.get("last") or ticker.get("close")) if isinstance(ticker, dict) else None
+        if not value or value <= 0:
+            raise ValueError("no last price")
+        return value
+
+    async def list_open_conditional_bot_orders(self):
+        """ONE open-orders call (conditional only): the bot's open conditional orders with the fields the invariant check compares."""
+        raw = await self.client.fetch_open_orders(self.symbol, None, None, {"trigger": True})
+        found: list[ConditionalOrder] = []
+        for o in raw or []:
+            if not isinstance(o, dict) or not _bot_owned(o.get("clientOrderId")):
+                continue
+            info = o.get("info") if isinstance(o.get("info"), dict) else {}
+            kind = info.get("orderType") or info.get("type") or o.get("type")
+            close = info.get("closePosition", o.get("closePosition"))
+            reduce = info.get("reduceOnly", o.get("reduceOnly"))
+            found.append(
+                ConditionalOrder(
+                    client_id=str(o.get("clientOrderId")),
+                    order_type=str(kind).upper() if kind else None,
+                    side=str(o.get("side")).lower() if o.get("side") else None,
+                    trigger_price=_f(o.get("triggerPrice") or o.get("stopPrice") or info.get("triggerPrice") or info.get("stopPrice")),
+                    close_position=(str(close).lower() == "true") if close is not None else None,
+                    reduce_only=(str(reduce).lower() == "true") if reduce is not None else None,
+                    working_type=str(info.get("workingType")).upper() if info.get("workingType") else None,
+                )
+            )
+        return found
 
     async def list_open_bot_orders(self):
         found: list[tuple[str, bool]] = []

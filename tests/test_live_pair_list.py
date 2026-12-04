@@ -32,12 +32,15 @@ from mba_bot.models import Customer, Trade  # noqa: E402
 from test_api_live_trading_safety import _signup_with_account  # noqa: E402
 
 _n = iter(range(1, 9999))
+_opened: list = []  # every client `_client()` entered: each one is exited after its test (an entered TestClient keeps the app's lifespan, and so the scheduler loop, running in a thread until it is exited)
 
 
 @pytest.fixture(autouse=True)
 def _clean():
     yield
     app.dependency_overrides.pop(get_settings, None)
+    while _opened:
+        _opened.pop().__exit__(None, None, None)
 
 
 def _on(**kw):
@@ -47,6 +50,7 @@ def _on(**kw):
 def _client():
     c = TestClient(app, base_url="https://testserver")
     c.__enter__()
+    _opened.append(c)
     email = f"pl{next(_n)}@example.com"
     _signup_with_account(c, email)
     return c, email
