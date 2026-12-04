@@ -700,6 +700,8 @@ def test_guard_prints_where_the_bot_is_imported_from_and_refuses_another_install
     folder = make_folder(tmp_path)
     _own_db(folder)
     monkeypatch.setattr(iso, "dotenv_files_above", lambda code_root: [])
+    monkeypatch.delenv("INVOCATION_ID", raising=False)  # a CI machine can run under systemd; the guard's refusal for that is tested below
+    monkeypatch.delenv("JOURNAL_STREAM", raising=False)
     origin, own = iso.import_origin()
     assert own and Path(origin).resolve().is_relative_to((ROOT / "src").resolve())
     assert iso.cmd_guard(SimpleNamespace(dir=str(folder))) == 0
@@ -709,6 +711,18 @@ def test_guard_prints_where_the_bot_is_imported_from_and_refuses_another_install
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: SimpleNamespace(origin="/opt/mba-bot/src/mba_bot/__init__.py"))
     assert iso.cmd_guard(SimpleNamespace(dir=str(folder))) == 1
     assert "would be imported from /opt/mba-bot/src/mba_bot/__init__.py" in capsys.readouterr().out
+
+
+def test_guard_refuses_when_the_environment_says_it_runs_under_systemd(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    folder = make_folder(tmp_path)
+    _own_db(folder)
+    monkeypatch.setattr(iso, "dotenv_files_above", lambda code_root: [])
+    monkeypatch.delenv("JOURNAL_STREAM", raising=False)
+    monkeypatch.setenv("INVOCATION_ID", "abc")
+    assert iso.cmd_guard(SimpleNamespace(dir=str(folder))) == 1
+    assert "systemd" in capsys.readouterr().out
 
 
 # --- B1: the meter records the class name and the Binance code of a failed request, nothing else -----------------------------------------------------------------------------------------------------
