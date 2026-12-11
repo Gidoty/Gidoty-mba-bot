@@ -39,6 +39,9 @@ export function closeReasonLabel(reason) {
       return "Safety exit";
     case "protection_transient_emergency_exit":
       return "Safety exit (connection issue)";
+    case "take_profit_market":
+    case "take_profit_immediate":
+      return "Take-profit";
     case "externally_closed":
       return "Closed on Binance";
     case "dust_unprotectable":
