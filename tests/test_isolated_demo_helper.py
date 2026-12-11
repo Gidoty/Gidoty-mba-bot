@@ -725,6 +725,18 @@ def test_guard_refuses_when_the_environment_says_it_runs_under_systemd(tmp_path,
     assert "systemd" in capsys.readouterr().out
 
 
+def test_a_folder_is_refused_when_only_journal_stream_is_set(tmp_path):
+    folder = make_folder(tmp_path)
+    assert problems(folder, tmp_path, environ={}) == []  # nothing else is wrong with this folder
+    assert any("systemd" in p for p in problems(folder, tmp_path, environ={"JOURNAL_STREAM": "8:12345"}))
+
+
+def test_a_folder_is_refused_when_only_invocation_id_is_set(tmp_path):
+    folder = make_folder(tmp_path)
+    assert problems(folder, tmp_path, environ={}) == []
+    assert any("systemd" in p for p in problems(folder, tmp_path, environ={"INVOCATION_ID": "abc"}))
+
+
 # --- B1: the meter records the class name and the Binance code of a failed request, nothing else -----------------------------------------------------------------------------------------------------
 
 
