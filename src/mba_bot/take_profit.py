@@ -155,6 +155,7 @@ PRESETS: dict[str, Config] = {
     "example_five_step": _preset("r", [(1, 30, STOP_BREAKEVEN), (2, 25, STOP_PREVIOUS), (3, 20, STOP_PREVIOUS), (4, 15, STOP_PREVIOUS), (5, 0, STOP_PREVIOUS)]),
     "example_three_step": _preset("r", [(1, 40, STOP_BREAKEVEN), (2, 30, STOP_PREVIOUS), (3, 0, STOP_TRAIL)]),
     "example_two_step": _preset("r", [(1.5, 50, STOP_BREAKEVEN), (3, 0, STOP_PREVIOUS)]),
+    "full_close_1r": _preset("r", [(1, 0, STOP_NONE)]),  # one level: when the price reaches 1 R the whole position is closed (the last level closes whatever remains), then the strategy waits for its next signal. Never the default.
     "example_protect_only": _preset("r", [(1, 0, STOP_BREAKEVEN), (2, 0, STOP_PREVIOUS), (3, 0, STOP_TRAIL), (50, 0, STOP_TRAIL)]),  # no part is closed; the last level (50 R, the largest allowed) is never reached in practice
 }
 

@@ -546,8 +546,8 @@ def _record_full_close(session, trade, row, prev_filled, qty, reason) -> None:
 
 async def _live_stop_action(ctx, trade, row, rows, cfg, *, price, atr, r, targets, buffer, account_id, kind) -> None:
     session = ctx.session
-    lv = cfg.levels[row.level - 1]
-    level = tp.stop_level(trade.side, lv.stop_action, index=row.level, targets=targets, entry=trade.entry_price, buffer=buffer, peak=trade.peak_price, atr=atr, r=r, cfg=cfg)
+    action = row.stop_action  # the STORED action of this level, never cfg.levels[row.level - 1]: the config may have changed since the rows were written (an open trade follows its stored rows)
+    level = tp.stop_level(trade.side, action, index=row.level, targets=targets, entry=trade.entry_price, buffer=buffer, peak=trade.peak_price, atr=atr, r=r, cfg=cfg)
     long_side = trade.side == "long"
     target = trade.stop_loss_price
     if level is not None and (level > trade.stop_loss_price if long_side else level < trade.stop_loss_price):
@@ -566,7 +566,7 @@ async def _live_stop_action(ctx, trade, row, rows, cfg, *, price, atr, r, target
     if result == "moved":
         row.stop_state, row.stop_price = "done", target
         session.commit()
-        if lv.stop_action == tp.STOP_TRAIL:
+        if action == tp.STOP_TRAIL:
             _TRAIL_MOVES[_tid(trade)] = int(ctx.now.timestamp() * 1000)
         logger.info(tp.journal_line(mode=ctx.settings.take_profit_mode, kind=kind, trade=_tid(trade), level=row.level, what="stop_moved", stop=target))
         await lifecycle._notify(ctx, f"[{lifecycle._mode_tag(ctx)}] Take profit {row.level} on {lifecycle._pair(ctx, trade)}: stop moved to {target:.4f}.")
@@ -637,8 +637,7 @@ async def _manage_paper(session, account, trade, settings, notifier, *, price, a
                 if account.notification_target is not None:
                     await notifier.send(account.notification_target, f"[PAPER] Take profit {row.level} on {trade.pair or account.pair}: closed {part:g} at {price:.4f}.")
         if row.state in TP_TERMINAL and row.stop_state == "pending":
-            lv = cfg.levels[row.level - 1]
-            level = tp.stop_level(trade.side, lv.stop_action, index=row.level, targets=targets, entry=trade.entry_price, buffer=buffer, peak=trade.peak_price, atr=atr, r=r_dist, cfg=cfg)
+            level = tp.stop_level(trade.side, row.stop_action, index=row.level, targets=targets, entry=trade.entry_price, buffer=buffer, peak=trade.peak_price, atr=atr, r=r_dist, cfg=cfg)  # the stored action of the level (see _live_stop_action)
             long_side = trade.side == "long"
             if level is not None and (level > trade.stop_loss_price if long_side else level < trade.stop_loss_price) and (level < price if long_side else level > price):
                 trade.stop_loss_price = level
