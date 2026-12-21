@@ -11,7 +11,7 @@ export default function More({ showAdmin = false }) {
           <ul className="overflow-hidden rounded-card border border-line bg-surface">
             {group.items.map((item, i) => (
               <li key={item.route} className={i > 0 ? "border-t border-line" : ""}>
-                <a href={`#/${item.route}`} className="flex min-h-[56px] items-center gap-3 px-4 text-sm font-medium text-fg hover:bg-surface-2">
+                <a href={`#/${item.route}`} className="flex min-h-[56px] items-center gap-3 px-4 text-[15px] font-medium text-fg hover:bg-surface-2">
                   <NavIcon route={item.route} className="h-[22px] w-[22px] text-muted" />
                   <span className="min-w-0 flex-1">{item.label}</span>
                   <NavIcon route="chevron" className="h-5 w-5 text-muted" />

@@ -3,8 +3,13 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { DESKTOP_TABS, HOME_ROUTE, desktopActive, desktopSplit, visibleTabCount } from "../lib/navigation.js";
 import { navigate } from "../useHashRoute.js";
 import BrandLogo from "./BrandLogo.jsx";
+import NavIcon from "./navIcons.jsx";
 
-const TAB_BASE = "relative flex h-14 items-center whitespace-nowrap px-3 text-sm font-medium";
+// 15 px text, 64 px bar. Padding is 12 px a side from 768 px and 16 px from 1024 px, so the seven tabs keep as much room as possible at the narrow end. A keyboard focus shows a 2 px ring inside the tab (the list clips anything outside it).
+const TAB_BASE = "group relative flex h-16 items-center whitespace-nowrap px-3 text-[15px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-line lg:px-4";
+// The bar under the active tab, and the lighter one that shows under a tab on hover. Both sit in the tab's padding, so they are as wide as the label.
+const ACTIVE_BAR = "absolute inset-x-3 bottom-0 h-[3px] rounded-t-full bg-brand-line lg:inset-x-4";
+const HOVER_BAR = "absolute inset-x-3 bottom-0 h-[3px] rounded-t-full bg-line-strong opacity-0 transition-opacity group-hover:opacity-60 lg:inset-x-4";
 
 // The top navigation bar from 768 px: the logo at the left, the tabs in ONE row, and a More menu at the right. The tabs never wrap and never scroll sideways: the ones that do not fit move into the More menu, rightmost
 // first. Every width is measured from a hidden copy of the tabs, so the split follows the real text and font.
@@ -37,17 +42,17 @@ export default function TopNav({ route, onLogout, showAdmin = false }) {
 
   return (
     <header className="sticky top-0 z-40 hidden border-b border-line bg-surface shell:block">
-      <div className="mx-auto flex h-14 max-w-[1280px] items-center gap-6 px-6">
+      <div className="mx-auto flex h-16 max-w-[1280px] items-center gap-4 px-4 lg:gap-6 lg:px-6">
         <button type="button" onClick={() => navigate(HOME_ROUTE)} className="shrink-0 text-left" aria-label="Metabridge Bot, Home">
           <BrandLogo dark={false} />
         </button>
-        <nav aria-label="Main" className="flex h-14 min-w-0 flex-1 items-center">
-          <ul ref={listRef} className="flex h-14 min-w-0 flex-1 flex-nowrap overflow-hidden">
+        <nav aria-label="Main" className="flex h-16 min-w-0 flex-1 items-center">
+          <ul ref={listRef} className="flex h-16 min-w-0 flex-1 flex-nowrap overflow-hidden">
             {tabs.map((t) => (
               <li key={t.route} className="shrink-0">
                 <a href={`#/${t.route}`} aria-current={active === t.route ? "page" : undefined} className={`${TAB_BASE} ${active === t.route ? "text-brand-text" : "text-muted hover:text-fg"}`}>
                   {t.label}
-                  {active === t.route && <span aria-hidden="true" className="absolute inset-x-3 bottom-0 h-0.5 bg-accent-line" />}
+                  <span aria-hidden="true" className={active === t.route ? ACTIVE_BAR : HOVER_BAR} />
                 </a>
               </li>
             ))}
@@ -119,9 +124,10 @@ function MoreMenu({ overflow, items, route, active, onLogout }) {
     }
   }
 
-  const item = "flex h-11 w-full items-center px-4 text-left text-sm font-medium focus:outline-none focus-visible:bg-surface-2";
+  const item = "flex h-12 w-full items-center gap-3 px-4 text-left text-[15px] font-medium focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-line";
   const entry = (t) => (
     <a key={t.route} role="menuitem" tabIndex={-1} href={`#/${t.route}`} aria-current={route === t.route ? "page" : undefined} onClick={() => close(false)} className={`${item} ${route === t.route ? "text-brand-text" : "text-fg"} hover:bg-surface-2`}>
+      <NavIcon route={t.route} className={`h-5 w-5 ${route === t.route ? "text-brand-text" : "text-muted"}`} />
       {t.label}
     </a>
   );
@@ -136,21 +142,22 @@ function MoreMenu({ overflow, items, route, active, onLogout }) {
         aria-controls="top-more-menu"
         onClick={() => setOpen((v) => !v)}
         onKeyDown={onButtonKey}
-        className={`${TAB_BASE} gap-1 ${active ? "text-brand-text" : "text-muted hover:text-fg"}`}
+        className={`${TAB_BASE} gap-1.5 ${active ? "text-brand-text" : "text-muted hover:text-fg"}`}
       >
         More
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="h-4 w-4">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={`h-4 w-4 transition-transform ${open ? "rotate-180" : ""}`}>
           <path d="M6 9l6 6 6-6" />
         </svg>
-        {active && <span aria-hidden="true" className="absolute inset-x-3 bottom-0 h-0.5 bg-accent-line" />}
+        <span aria-hidden="true" className={active ? ACTIVE_BAR : HOVER_BAR} />
       </button>
       {open && (
-        <div ref={menuRef} id="top-more-menu" role="menu" aria-label="More" onKeyDown={onMenuKey} className="absolute right-0 top-full z-50 mt-1 w-60 overflow-hidden rounded-card border border-line bg-surface py-1 shadow-lg">
+        <div ref={menuRef} id="top-more-menu" role="menu" aria-label="More" onKeyDown={onMenuKey} className="absolute right-0 top-full z-50 mt-1 w-72 overflow-hidden rounded-card border border-line bg-surface py-1.5 shadow-lg">
           {overflow.map(entry)}
           {overflow.length > 0 && <div role="separator" className="my-1 border-t border-line" />}
           {items.map(entry)}
           <div role="separator" className="my-1 border-t border-line" />
           <button type="button" role="menuitem" tabIndex={-1} onClick={() => { close(false); onLogout(); }} className={`${item} text-fg hover:bg-surface-2`}>
+            <NavIcon route="logout" className="h-5 w-5 text-muted" />
             Log out
           </button>
         </div>
