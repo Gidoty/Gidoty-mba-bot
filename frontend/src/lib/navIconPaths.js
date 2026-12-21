@@ -16,4 +16,6 @@ export const ICON_PATHS = {
   account: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
   admin: "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6zM9 12l2 2 4-4",
   chevron: "M9 6l6 6-6 6",
+  // Used by the Log out row of the top bar's More menu (not a route).
+  logout: "M9 4H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h3M16 8l4 4-4 4M20 12H10",
 };

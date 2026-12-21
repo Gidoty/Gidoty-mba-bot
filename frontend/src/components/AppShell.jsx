@@ -47,16 +47,16 @@ export default function AppShell({ route, onLogout, botCode, showAdmin = false, 
   );
 }
 
-// One item of the bottom bar: a 22 px icon with its label under it (11 px, never cut off: the item is as wide as its label), at least 56 px tall and 44 px wide. Active: the brand colour and a short bar at the top edge.
+// One item of the bottom bar: a 22 px icon with its label under it (12 px, never cut off: the item is as wide as its label), at least 56 px tall and 48 px wide. Active: the brand colour and a short bar at the top edge.
 function TabLink({ item, active }) {
   return (
     <button
       type="button"
       onClick={() => navigate(item.route)}
       aria-current={active ? "page" : undefined}
-      className={`relative flex min-h-[56px] min-w-[44px] flex-1 basis-auto flex-col items-center justify-center gap-1 whitespace-nowrap px-1 text-[11px] font-medium leading-none ${active ? "text-brand-text" : "text-muted"}`}
+      className={`relative flex min-h-[56px] min-w-[48px] flex-1 basis-auto flex-col items-center justify-center gap-1 whitespace-nowrap px-1 text-xs font-medium leading-none ${active ? "text-brand-text" : "text-muted"}`}
     >
-      {active && <span aria-hidden="true" className="absolute left-1/2 top-0 h-[3px] w-7 -translate-x-1/2 rounded-b bg-accent-line" />}
+      {active && <span aria-hidden="true" className="absolute left-1/2 top-0 h-[3px] w-7 -translate-x-1/2 rounded-b bg-brand-line" />}
       <NavIcon route={item.route} />
       <span>{item.label}</span>
     </button>

@@ -122,8 +122,9 @@ test("the top bar is sticky, from 768 px, one row, muted tabs and a brand underl
   assert.ok(top.includes("sticky top-0") && top.includes("hidden") && top.includes("shell:block"));
   assert.ok(top.includes("whitespace-nowrap") && top.includes("flex-nowrap") && top.includes("overflow-hidden"));
   assert.ok(!/flex-wrap|overflow-x-auto|overflow-x-scroll|overflow-auto|overflow-scroll/.test(top.slice(top.indexOf("export default function TopNav"))), "never wraps, never scrolls sideways");
-  assert.ok(top.includes("text-muted") && top.includes("text-brand-text") && top.includes("h-0.5") && top.includes("bg-accent-line"));
-  assert.equal(top.split("absolute inset-x-3 bottom-0 h-0.5 bg-accent-line").length - 1, 2, "the active tab and the active More button both have the 2 px underline");
+  assert.ok(top.includes("text-muted") && top.includes("text-brand-text") && top.includes("h-[3px]") && top.includes("bg-brand-line"));
+  assert.ok(!top.includes("bg-accent-line"), "bg-accent-line is not a class Tailwind generates (the accent colour has no \"line\" shade), so a bar using it never showed");
+  assert.equal(top.split("<span aria-hidden=\"true\" className={active === t.route ? ACTIVE_BAR : HOVER_BAR} />").length - 1 + top.split("<span aria-hidden=\"true\" className={active ? ACTIVE_BAR : HOVER_BAR} />").length - 1, 2, "the active tab and the active More button both have the 3 px underline");
   assert.equal(top.split('"text-brand-text" : "text-muted hover:text-fg"').length - 1, 2, "inactive tabs and the More button use the muted token");
   assert.ok(/<nav aria-label="Main" className="[^"]*shell:hidden/.test(shell), "the bottom bar is for phones only");
   assert.ok(/<header className="[^"]*shell:hidden/.test(shell), "so is the small top bar");
@@ -161,7 +162,7 @@ test("the bottom bar is built as asked", () => {
   assert.equal(shell.split('aria-label="Main"').length - 1, 1, "the bottom bar is labelled Main");
   assert.equal(src("../components/TopNav.jsx").split('aria-label="Main"').length - 1, 1, "so is the top bar (only one of them is on screen at any width)");
   assert.equal(shell.split('aria-current={active ? "page" : undefined}').length - 1, 1, "the bottom bar marks the active item");
-  assert.ok(shell.includes("min-h-[56px]") && shell.includes("min-w-[44px]") && shell.includes("pb-[env(safe-area-inset-bottom)]") && shell.includes("text-[11px]"));
+  assert.ok(shell.includes("min-h-[56px]") && shell.includes("min-w-[48px]") && shell.includes("pb-[env(safe-area-inset-bottom)]") && shell.includes("text-xs") && !shell.includes("text-[11px]"), "labels are 12 px, rows at least 48 px");
   assert.ok(shell.includes("fixed inset-x-0 bottom-0"));
   assert.ok(shell.includes("whitespace-nowrap") && !/truncate|text-ellipsis|overflow-hidden/.test(shell.slice(shell.indexOf("function TabLink"))), "a label is never cut off");
   assert.ok(shell.includes("BOTTOM_TABS.map"));
