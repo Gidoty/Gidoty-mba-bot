@@ -53,5 +53,39 @@ Nothing is switched on by this change. To use it the owner sets `LIVE_MULTI_POSI
 ## What Binance's documentation says, and what stays unverified
 The documentation pages (developers.binance.com: general info and rate limits, change margin type, new order, FAQ) could **not be read** from the build environment: the host answers with an empty HTTP 202 (a bot challenge), which is not bypassed. So nothing below is quoted from the documentation.
 * **From the code in the repository:** the margin type is a per-symbol setting on Binance (ccxt 4.5.88 lists a `marginType` call per symbol, weight 1); a second `closePosition` stop in the same direction is refused with code -4130 "An open stop or take profit order with GTE and closePosition in the direction is existing" (journal and the check script of #128); the response header `x-mbx-used-weight-1m` exists on Binance responses (the research code already reads it); ccxt's own sample of the exchange information lists the filters `MAX_NUM_ORDERS` and `MAX_NUM_ALGO_ORDERS` (the sample is for Spot, with 200 and 5), so a per-symbol limit on resting conditional orders exists; its Futures value is **unverified**.
-* **Unverified until the Demo run (`ops/testnet/check_multi_position.py`):** that isolated margin is held per symbol with several USDT-M positions open (each position having its own margin, none sharing a liquidation price); whether margin can be set to isolated on a pair that already has an open position or order (the bot's entry checks refuse non-isolated, so an account must be isolated before it trades); whether the available balance drops by about each position's initial margin as expected; whether the -4130 refusal is per symbol (so three symbols can each rest a `closePosition` stop) or per account; the number of resting stops per symbol and per account; the request weight and order counts consumed by a cycle that reads three pairs and places three entries and three stops; what happens to a resting `closePosition` stop when a partial reduceOnly order shrinks one of the positions; and, on the real service, everything the demo system does differently from production.
+* **Demo run, 11 Dec 2026 (details in the next section). Each item below names its result on the Binance Futures DEMO system or stays marked unverified. Nothing here is proven for the real exchange.**
+  * Isolated margin held per symbol with several USDT-M positions open: the margin type read back as isolated on each of the three pairs after each step. Each position's own margin and liquidation price were **not** read, so "none sharing a liquidation price" stays **unverified**.
+  * Margin set to isolated on a pair that already has an open position or order: **unverified**. The script only starts on flat pairs, and the bot's entry checks still refuse non-isolated, so an account must be isolated before it trades.
+  * Available balance dropping by about each position's initial margin: on the demo each step dropped the available balance (2.60402399, then 0.44535366, then 0.30713761 USDT), by roughly the position value divided by 20 each time. The output does not state the demo account's leverage.
+  * The -4130 refusal, per symbol or per account: on the demo no -4130 appeared. Three symbols each rested one `closePosition` stop (resting stops 1, then 2, then 3), so the refusal was not per account in this run.
+  * Number of resting stops per symbol and per account: the demo showed one per symbol and three in total. The maximum number of resting conditional orders per account on the real exchange is **unverified** (an earlier demo meter found a limit of 100 on the demo).
+  * Request weight: the used weight per minute read 171, 209, 247 and 285 at the four steps, and 21 after the partial close (the weight window had reset). A bot cycle that reads three pairs and places three entries and three stops was **not** run, so its weight and order counts stay **unverified**.
+  * What happens to a resting `closePosition` stop when a partial reduceOnly order shrinks a position: all three stops were still resting afterwards. The quantity the ETH stop then covers was not read back (a `closePosition` order carries no quantity), so that stays **unverified**.
+  * Everything the demo system does differently from production: **unverified**.
 * **Also unverified:** profit, and any behaviour on a real account. The fake exchange of the tests has its own balance per pair and proves control flow only.
+
+## Demo run result, 11 Dec 2026 (ops/testnet/check_multi_position.py, owner-run, Binance Futures DEMO only)
+What the output of that run shows, and nothing more. It is a result on the demo system. It proves nothing for the real exchange.
+
+Run: pairs ETH/USDT, BNB/USDT and XRP/USDT, one long each (0.036 ETH, 0.02 BNB, 8.2 XRP), isolated margin set on each pair while it was flat, one `closePosition` stop 3 percent below on each, then `--partial`: a reduceOnly market order closed half of the ETH position (0.036 to 0.018). The script finished clean: every pair flat, nothing resting.
+
+| Fact | Output |
+|---|---|
+| Margin read back after each step | ETH/USDT=isolated, then plus BNB/USDT=isolated, then plus XRP/USDT=isolated |
+| Stops read back resting | kind `stop_market_close` on each: ETH stop 1401.29, BNB 430.49, XRP 0.7455 |
+| -4130 refusal | none. Three symbols each rested one `closePosition` stop, so the refusal was not per account in this run |
+| Resting stops after each stop | 1, then 2, then 3 |
+| Resting regular orders | 0 throughout |
+| Available balance | 4534.27955170 before; 4531.67552771 after ETH; 4531.23017405 after BNB; 4530.92303644 after XRP |
+| Used request weight per minute at each step | 171, 209, 247, 285; after the partial 21 (the weight window had reset) |
+| After the partial reduceOnly on ETH (position 0.018) | resting stops still 3 |
+| Final | all three pairs flat, orders resting 0 |
+
+Each balance step dropped by roughly the position value divided by 20. The output does not state the demo account's leverage, so none is stated here.
+
+Still unverified, and to stay marked so:
+* The quantity the ETH stop covers after the partial close. It is a `closePosition` order and no quantity was read back.
+* Isolated margin set on a pair that already has an open position or order. The script only starts on flat pairs.
+* The maximum number of resting conditional orders per account on the real exchange (an earlier demo meter found a limit of 100 on the demo).
+* Everything the demo does differently from production.
+* Profit.
