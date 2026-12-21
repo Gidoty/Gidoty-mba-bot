@@ -9,26 +9,29 @@ import NavIcon from "./navIcons.jsx";
 const TAB_BASE = "group relative flex h-16 items-center whitespace-nowrap px-3 text-[15px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-line lg:px-4";
 // The bar under the active tab, and the lighter one that shows under a tab on hover. Both sit in the tab's padding, so they are as wide as the label.
 const ACTIVE_BAR = "absolute inset-x-3 bottom-0 h-[3px] rounded-t-full bg-brand-line lg:inset-x-4";
+const MORE_EXTRA = "gap-1.5";
 const HOVER_BAR = "absolute inset-x-3 bottom-0 h-[3px] rounded-t-full bg-line-strong opacity-0 transition-opacity group-hover:opacity-60 lg:inset-x-4";
 
-// The top navigation bar from 768 px: the logo at the left, the tabs in ONE row, and a More menu at the right. The tabs never wrap and never scroll sideways: the ones that do not fit move into the More menu, rightmost
-// first. Every width is measured from a hidden copy of the tabs, so the split follows the real text and font.
+// The top navigation bar from 768 px: the logo, then the tabs in ONE row with the More button as the last item of that row, directly after the last visible tab. The tabs never wrap and never scroll sideways: the ones that do not
+// fit move into the More menu, rightmost first. The room for tabs is the width of the slot after the logo MINUS the More button, so More is never clipped. Every width (each tab and the More button) is measured from a hidden
+// copy that uses the same classes, so the split follows the real text and font. The slot stretches only to be measured; the tabs and More stay together at its left.
 export default function TopNav({ route, onLogout, showAdmin = false }) {
   const [visible, setVisible] = useState(DESKTOP_TABS.length);
-  const listRef = useRef(null);
+  const slotRef = useRef(null);
   const measureRef = useRef(null);
 
   useLayoutEffect(() => {
     const measure = () => {
-      const list = listRef.current;
+      const slot = slotRef.current;
       const copy = measureRef.current;
-      if (!list || !copy) return;
+      if (!slot || !copy) return;
       const widths = [...copy.children].map((c) => c.getBoundingClientRect().width);
-      setVisible(visibleTabCount(widths, list.clientWidth));
+      const moreWidth = widths.pop(); // the last child of the copy is the More button
+      setVisible(visibleTabCount(widths, slot.clientWidth - moreWidth));
     };
     measure();
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
-    if (observer && listRef.current) observer.observe(listRef.current);
+    if (observer && slotRef.current) observer.observe(slotRef.current);
     window.addEventListener("resize", measure);
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(measure);
     return () => {
@@ -46,8 +49,8 @@ export default function TopNav({ route, onLogout, showAdmin = false }) {
         <button type="button" onClick={() => navigate(HOME_ROUTE)} className="shrink-0 text-left" aria-label="Metabridge Bot, Home">
           <BrandLogo dark={false} />
         </button>
-        <nav aria-label="Main" className="flex h-16 min-w-0 flex-1 items-center">
-          <ul ref={listRef} className="flex h-16 min-w-0 flex-1 flex-nowrap overflow-hidden">
+        <nav ref={slotRef} aria-label="Main" className="flex h-16 min-w-0 flex-1 items-center justify-start">
+          <ul className="flex h-16 shrink-0 flex-nowrap overflow-hidden">
             {tabs.map((t) => (
               <li key={t.route} className="shrink-0">
                 <a href={`#/${t.route}`} aria-current={active === t.route ? "page" : undefined} className={`${TAB_BASE} ${active === t.route ? "text-brand-text" : "text-muted hover:text-fg"}`}>
@@ -66,6 +69,9 @@ export default function TopNav({ route, onLogout, showAdmin = false }) {
             {t.label}
           </span>
         ))}
+        <span className={`${TAB_BASE} ${MORE_EXTRA}`}>
+          <MoreLabel open={false} />
+        </span>
       </div>
     </header>
   );
@@ -142,12 +148,9 @@ function MoreMenu({ overflow, items, route, active, onLogout }) {
         aria-controls="top-more-menu"
         onClick={() => setOpen((v) => !v)}
         onKeyDown={onButtonKey}
-        className={`${TAB_BASE} gap-1.5 ${active ? "text-brand-text" : "text-muted hover:text-fg"}`}
+        className={`${TAB_BASE} ${MORE_EXTRA} ${active ? "text-brand-text" : "text-muted hover:text-fg"}`}
       >
-        More
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={`h-4 w-4 transition-transform ${open ? "rotate-180" : ""}`}>
-          <path d="M6 9l6 6 6-6" />
-        </svg>
+        <MoreLabel open={open} />
         <span aria-hidden="true" className={active ? ACTIVE_BAR : HOVER_BAR} />
       </button>
       {open && (
@@ -163,5 +166,17 @@ function MoreMenu({ overflow, items, route, active, onLogout }) {
         </div>
       )}
     </div>
+  );
+}
+
+// The words "More" and the chevron: shared by the real button and the hidden measuring copy, so both are the same width.
+function MoreLabel({ open }) {
+  return (
+    <>
+      More
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={`h-4 w-4 transition-transform ${open ? "rotate-180" : ""}`}>
+        <path d="M6 9l6 6 6-6" />
+      </svg>
+    </>
   );
 }

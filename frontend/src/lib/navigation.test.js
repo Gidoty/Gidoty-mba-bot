@@ -107,7 +107,7 @@ test("no sidebar and no hamburger are left; the top bar is a real navigation wit
   const top = src("../components/TopNav.jsx");
   assert.ok(!/<aside|sidebar|SideLink|☰|hamburger/i.test(codeOf(shell) + codeOf(top)));
   assert.ok(!/aria-label="(Menu|Open menu|Navigation menu)"/i.test(shell + top));
-  assert.ok(top.includes('<nav aria-label="Main"') && top.includes('aria-current={active === t.route ? "page" : undefined}'));
+  assert.ok(top.includes('<nav ref={slotRef} aria-label="Main"') && top.includes('aria-current={active === t.route ? "page" : undefined}'));
   assert.ok(top.includes('aria-haspopup="menu"') && top.includes("aria-expanded={open}") && top.includes('role="menu"') && top.includes('role="menuitem"'));
   for (const key of ['"Escape"', '"ArrowDown"', '"ArrowUp"', '"Home"', '"End"', '"Tab"']) assert.ok(top.includes(key), key);
   assert.ok(top.includes("buttonRef.current?.focus()"), "closing can give the focus back to the More button");
@@ -133,6 +133,16 @@ test("the top bar is sticky, from 768 px, one row, muted tabs and a brand underl
   assert.ok(/shell:\s*"768px"/.test(tailwind));
   assert.ok(/max-width:\s*767px/.test(readFileSync(new URL("../index.css", import.meta.url), "utf8")));
   assert.ok(top.includes("visibleTabCount") && top.includes("ResizeObserver"));
+  // More directly after the last tab, measured so it is never clipped:
+  const list = top.match(/<ul className="([^"]*)"/)[1];
+  assert.ok(!/flex-1/.test(list) && list.includes("shrink-0") && list.includes("flex-nowrap") && list.includes("overflow-hidden"), "the tab list is as wide as its tabs; it does not stretch and push More to the right edge");
+  assert.ok(top.includes("justify-start"), "the tabs and More are one left-aligned group");
+  assert.ok(top.includes("widths.pop()") && top.includes("slot.clientWidth - moreWidth"), "the room for tabs is the slot minus the measured More button");
+  assert.ok(top.includes("<MoreLabel open={false} />") && top.includes("<MoreLabel open={open} />"), "the hidden copy and the real button share one label, and both use TAB_BASE");
+  assert.ok(top.includes("absolute right-0 top-full") && top.includes("w-72"), "the panel hangs from the right edge of the button, so it never runs past the right of the window");
+  // The room left for tabs after reserving the More button: the pure function needs no new argument.
+  assert.equal(visibleTabCount([100, 100, 100], 300 - 90), 2);
+  assert.equal(visibleTabCount([100, 100, 100], 300), 3);
 });
 
 test("the More item is active on More and on every page inside it, and a page with a tab keeps its own tab", () => {
