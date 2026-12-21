@@ -114,7 +114,7 @@ def test_parse_config_json_round_trip_and_bad_json():
 
 
 def test_the_presets_are_valid_and_the_example_matches_the_note():
-    assert set(tp.PRESETS) == {"example_five_step", "example_three_step", "example_two_step", "example_protect_only"}
+    assert set(tp.PRESETS) == {"example_five_step", "example_three_step", "example_two_step", "example_protect_only", "full_close_1r"}
     five = tp.PRESETS["example_five_step"]
     assert [(l.target, l.close_pct) for l in five.levels] == [(1, 30), (2, 25), (3, 20), (4, 15), (5, 0)]
     assert [l.stop_action for l in five.levels] == ["breakeven", "previous_level", "previous_level", "previous_level", "previous_level"]

@@ -75,7 +75,10 @@ Provisional presets, **untuned**, example only, chosen for readability and not f
 | `example_five_step` | 1R 30% breakeven, 2R 25% previous level, 3R 20% previous level, 4R 15% previous level, 5R rest |
 | `example_three_step` | 1R 40% breakeven, 2R 30% previous level, 3R rest with trail |
 | `example_two_step` | 1.5R 50% breakeven, 3R rest (previous level) |
+| `full_close_1r` | 1R rest, no stop action: one level that closes the whole position at 1R |
 | `example_protect_only` | 1R 0% breakeven, 2R 0% previous level, 3R 0% trail, and a last level at 50R (the largest allowed, never reached in practice): no partial close, stops only |
+
+**`full_close_1r`, in plain words.** One level at 1R (the distance from the entry to the stop the trade started with). When the price reaches it, the bot closes the whole remaining position with its normal exit (`execute_exit`, reason `take_profit`: the resting stop is cancelled first, then a reduce-only market order closes what the exchange still holds), and the strategy then waits for its next signal. It sells no part earlier and moves no stop on the way. It is not the default: the default preset stays `example_five_step` and nothing switches to `full_close_1r` by itself. The owner chooses it by setting `TAKE_PROFIT_PRESET=full_close_1r` (or an account's own config) in his own settings and restarting. The layer looks about once per poll round, so a price that touches 1R and falls back between two rounds is not closed (see the recommendation under "Execution: A, B or C", which names this limit). Read the audit in the pull request before using it with real money.
 
 ### Modes
 
