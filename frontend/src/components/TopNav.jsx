@@ -130,7 +130,7 @@ function MoreMenu({ overflow, items, route, active, onLogout }) {
     }
   }
 
-  const item = "flex h-12 w-full items-center gap-3 px-4 text-left text-[15px] font-medium focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-line";
+  const item = "flex h-12 w-full items-center gap-3 px-4 text-left text-[15px] font-normal focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-line";
   const entry = (t) => (
     <a key={t.route} role="menuitem" tabIndex={-1} href={`#/${t.route}`} aria-current={route === t.route ? "page" : undefined} onClick={() => close(false)} className={`${item} ${route === t.route ? "text-brand-text" : "text-fg"} hover:bg-surface-2`}>
       <NavIcon route={t.route} className={`h-5 w-5 ${route === t.route ? "text-brand-text" : "text-muted"}`} />
@@ -156,9 +156,9 @@ function MoreMenu({ overflow, items, route, active, onLogout }) {
       {open && (
         <div ref={menuRef} id="top-more-menu" role="menu" aria-label="More" onKeyDown={onMenuKey} className="absolute right-0 top-full z-50 mt-1 w-72 overflow-hidden rounded-card border border-line bg-surface py-1.5 shadow-lg">
           {overflow.map(entry)}
-          {overflow.length > 0 && <div role="separator" className="my-1 border-t border-line" />}
+          {overflow.length > 0 && <div role="separator" className="mx-4 my-1.5 border-t border-line" />}
           {items.map(entry)}
-          <div role="separator" className="my-1 border-t border-line" />
+          <div role="separator" className="mx-4 my-1.5 border-t border-line" />
           <button type="button" role="menuitem" tabIndex={-1} onClick={() => { close(false); onLogout(); }} className={`${item} text-fg hover:bg-surface-2`}>
             <NavIcon route="logout" className="h-5 w-5 text-muted" />
             Log out
